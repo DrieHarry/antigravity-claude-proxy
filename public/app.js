@@ -108,21 +108,57 @@ document.addEventListener('alpine:init', () => {
             this.startAutoRefresh();
             document.addEventListener('refresh-interval-changed', () => this.startAutoRefresh());
 
-            // Initial Fetch
-            Alpine.store('data').fetchData();
+            // Initial Fetch (defer if opened in a background tab until visible)
+            if (!document.hidden) {
+                this.fetchData();
+            }
         },
 
         refreshTimer: null,
+        _refreshVisibilitySetup: false,
+        _refreshVisibilityHandler: null,
+        _lastAutoRefreshAt: 0,
 
-        fetchData() {
-            Alpine.store('data').fetchData();
+        fetchData({ refresh = false } = {}) {
+            this._lastAutoRefreshAt = Date.now();
+            Alpine.store('data').fetchData({ refresh });
+        },
+
+        stopAutoRefresh() {
+            if (this.refreshTimer) {
+                clearInterval(this.refreshTimer);
+                this.refreshTimer = null;
+            }
         },
 
         startAutoRefresh() {
-            if (this.refreshTimer) clearInterval(this.refreshTimer);
-            const interval = parseInt(Alpine.store('settings')?.refreshInterval || 60);
+            this.stopAutoRefresh();
+
+            if (!this._refreshVisibilitySetup) {
+                this._refreshVisibilitySetup = true;
+                this._refreshVisibilityHandler = () => {
+                    if (document.hidden) {
+                        this.stopAutoRefresh();
+                    } else {
+                        const intervalMs = parseInt(Alpine.store('settings')?.refreshInterval || 300, 10) * 1000;
+                        if (intervalMs > 0 && Date.now() - this._lastAutoRefreshAt >= intervalMs) {
+                            this.fetchData();
+                        }
+                        this.startAutoRefresh();
+                    }
+                };
+                document.addEventListener('visibilitychange', this._refreshVisibilityHandler);
+            }
+
+            if (document.hidden) return;
+
+            const interval = parseInt(Alpine.store('settings')?.refreshInterval || 300, 10);
             if (interval > 0) {
-                this.refreshTimer = setInterval(() => Alpine.store('data').fetchData(), interval * 1000);
+                this.refreshTimer = setInterval(() => {
+                    if (!document.hidden) {
+                        this.fetchData();
+                    }
+                }, interval * 1000);
             }
         },
 

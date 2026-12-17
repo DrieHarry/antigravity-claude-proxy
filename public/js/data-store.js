@@ -108,17 +108,21 @@ document.addEventListener('alpine:init', () => {
             }
         },
 
-        async fetchData() {
-            // Only show skeleton on initial load if we didn't restore from cache
-            if (this.initialLoad) {
+        async fetchData({ refresh = false } = {}) {
+            // Only show skeleton on initial load if we didn't restore from cache;
+            // animate the navbar refresh button during explicit manual refreshes.
+            if (this.initialLoad || refresh) {
                 this.loading = true;
             }
             try {
                 // Get password from global store
                 const password = Alpine.store('global').webuiPassword;
 
-                // Include history for dashboard (single API call optimization)
-                const url = '/account-limits?includeHistory=true';
+                // Include history for dashboard (single API call optimization).
+                // Automatic background polls reuse server-cached quotas; only manual refreshes pass refresh=true.
+                const url = refresh
+                    ? '/account-limits?includeHistory=true&refresh=true'
+                    : '/account-limits?includeHistory=true';
                 const { response, newPassword } = await window.utils.request(url, {}, password);
 
                 if (newPassword) Alpine.store('global').webuiPassword = newPassword;

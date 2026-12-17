@@ -14,6 +14,10 @@ const SIGNATURE_STORE_FOR_TESTS = path.join(
     fs.mkdtempSync(path.join(os.tmpdir(), 'sigstore-tests-')),
     'store.json'
 );
+const QUOTA_PAUSE_STORE_FOR_TESTS = path.join(
+    fs.mkdtempSync(path.join(os.tmpdir(), 'quotapause-tests-')),
+    'pauses.json'
+);
 
 const tests = [
     { name: 'Account Selection Strategies', file: 'test-strategies.cjs' },
@@ -46,6 +50,7 @@ const tests = [
     { name: 'Model Alias Resolver', file: 'test-model-resolver.cjs' },
     { name: 'Streaming Whitespace', file: 'test-streaming-whitespace.cjs' },
     { name: 'Account Quotas', file: 'test-account-quotas.cjs' },
+    { name: 'Quota Endpoints & Caching Hardening', file: 'test-quota-endpoints.cjs' },
     { name: '403 Account Rotation (Unit)', file: 'test-403-account-rotation.cjs' },
     { name: '403 Account Rotation (Integration)', file: 'test-403-integration.cjs' },
     { name: 'Ban Mark Survives Restart', file: 'test-ban-persistence.cjs' },
@@ -64,8 +69,12 @@ async function runTest(test) {
         const testPath = path.join(__dirname, test.file);
         const child = spawn('node', [testPath], {
             stdio: 'inherit',
-            // Unit tests must never write into the real persisted signature store.
-            env: { ...process.env, ANTIGRAVITY_SIGNATURE_STORE: SIGNATURE_STORE_FOR_TESTS }
+            // Unit tests must never write into the real persisted stores.
+            env: {
+                ...process.env,
+                ANTIGRAVITY_SIGNATURE_STORE: SIGNATURE_STORE_FOR_TESTS,
+                ANTIGRAVITY_QUOTA_PAUSE_STORE: QUOTA_PAUSE_STORE_FOR_TESTS
+            }
         });
 
         child.on('close', (code) => {

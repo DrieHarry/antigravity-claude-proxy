@@ -3,7 +3,7 @@
  */
 document.addEventListener('alpine:init', () => {
     Alpine.store('settings', {
-        refreshInterval: 60,
+        refreshInterval: 300,
         logLimit: 2000,
         showExhausted: true,
         showHiddenModels: false,

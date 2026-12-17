@@ -13,6 +13,8 @@ window.Components.quotaWindows = () => ({
     error: null,
     fetchedAt: null,
     _timer: null,
+    _visibilityHandler: null,
+    _lastFetchedAt: 0,
 
     // Window keys in display order, with their translation keys
     windowDefs: [
@@ -21,6 +23,19 @@ window.Components.quotaWindows = () => ({
     ],
 
     init() {
+        this._visibilityHandler = () => {
+            if (document.hidden) {
+                this._stopTimer();
+            } else if (this.$store.global.activeTab === 'dashboard') {
+                const intervalMs = window.AppConstants?.INTERVALS?.QUOTA_WINDOWS_REFRESH || 300000;
+                if (Date.now() - this._lastFetchedAt >= intervalMs) {
+                    this.fetchQuotas();
+                }
+                this._startTimer();
+            }
+        };
+        document.addEventListener('visibilitychange', this._visibilityHandler);
+
         if (this.$store.global.activeTab === 'dashboard') this.start();
 
         this.$watch('$store.global.activeTab', (val) => {
@@ -31,24 +46,44 @@ window.Components.quotaWindows = () => ({
 
     destroy() {
         this.stop();
-    },
-
-    start() {
-        this.fetchQuotas();
-        if (!this._timer) {
-            this._timer = setInterval(() => this.fetchQuotas(), window.AppConstants?.INTERVALS?.QUOTA_WINDOWS_REFRESH || 300000);
+        if (this._visibilityHandler) {
+            document.removeEventListener('visibilitychange', this._visibilityHandler);
+            this._visibilityHandler = null;
         }
     },
 
-    stop() {
+    _startTimer() {
+        if (!this._timer && !document.hidden) {
+            const intervalMs = window.AppConstants?.INTERVALS?.QUOTA_WINDOWS_REFRESH || 300000;
+            this._timer = setInterval(() => {
+                if (!document.hidden) {
+                    this.fetchQuotas();
+                }
+            }, intervalMs);
+        }
+    },
+
+    _stopTimer() {
         if (this._timer) {
             clearInterval(this._timer);
             this._timer = null;
         }
     },
 
+    start() {
+        if (!document.hidden) {
+            this.fetchQuotas();
+            this._startTimer();
+        }
+    },
+
+    stop() {
+        this._stopTimer();
+    },
+
     /** @param {{ refresh?: boolean }} [options] refresh: look at Google now (the server allows it once a minute per account) */
     async fetchQuotas({ refresh = false } = {}) {
+        this._lastFetchedAt = Date.now();
         try {
             const store = Alpine.store('global');
             const url = refresh ? '/api/account-quotas?refresh=true' : '/api/account-quotas';
