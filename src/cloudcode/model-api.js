@@ -11,6 +11,7 @@ import {
     LOAD_CODE_ASSIST_HEADERS,
     CLIENT_METADATA,
     getModelFamily,
+    isImageModel,
     MODEL_VALIDATION_CACHE_TTL_MS
 } from '../constants.js';
 import { logger } from '../utils/logger.js';
@@ -47,6 +48,9 @@ function isSupportedModel(modelId) {
  * @returns {boolean}
  */
 function isOldGemini(modelId) {
+    // Keep image-generation models (e.g. gemini-3.1-flash-image) visible in /v1/models
+    if (isImageModel(modelId)) return false;
+
     // 'gemini-pro-agent' carries no version number in its id at all - it's
     // an unversioned duplicate alias of gemini-3.1-pro-high, so it's always
     // old regardless of what the version regex below would say.

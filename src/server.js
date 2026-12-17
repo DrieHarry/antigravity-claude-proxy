@@ -8,7 +8,8 @@ import express from 'express';
 import cors from 'cors';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { sendMessage, sendMessageStream, listModels, retrieveModel, isValidModel, getAvailableModelIds } from './cloudcode/index.js';
+import { sendMessage, sendMessageStream, generateImages, listModels, retrieveModel, isValidModel, getAvailableModelIds } from './cloudcode/index.js';
+import { parseMultipartImageEdit, validateImageRequest } from './cloudcode/image-handler.js';
 import { resolveModelAlias } from './cloudcode/model-resolver.js';
 import { createAccountQuotaReporter, fetchQuotaSummary } from './cloudcode/quota-summary.js';
 import { createFreshCache } from './utils/fresh-cache.js';
@@ -19,8 +20,8 @@ import { config } from './config.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 import { forceRefresh } from './auth/token-extractor.js';
-import { REQUEST_BODY_LIMIT, BUILTIN_MODEL_MAPPINGS, STREAM_HEADER_GRACE_MS, STREAM_PING_INTERVAL_MS } from './constants.js';
-import { ClientDisconnectedError } from './errors.js';
+import { REQUEST_BODY_LIMIT, BUILTIN_MODEL_MAPPINGS, STREAM_HEADER_GRACE_MS, STREAM_PING_INTERVAL_MS, DEFAULT_IMAGE_MODEL } from './constants.js';
+import { ClientDisconnectedError, isRateLimitError } from './errors.js';
 import { firstEvent, writeEvents } from './utils/stream-response.js';
 import { AccountManager } from './account-manager/index.js';
 import { refreshAccountQuota, ModelCatalogRefresher } from './account-manager/model-catalog.js';
@@ -1254,6 +1255,191 @@ app.post('/v1/messages', async (req, res) => {
         }
     }
 });
+
+/**
+ * Format an image-generation error into the OpenAI-compatible error envelope.
+ * Unlike /v1/messages (which maps 429 to 400 to stop Claude Code auto-retries),
+ * image endpoints return standard HTTP 429 for rate-limit errors.
+ */
+function parseImageError(error) {
+    if (error?.statusCode) {
+        return {
+            statusCode: error.statusCode,
+            errorType: error.errorType || 'invalid_request_error',
+            errorMessage: error.message,
+            param: error.param ?? null,
+            code: error.code ?? null
+        };
+    }
+    if (isRateLimitError(error)) {
+        const { errorMessage } = parseError(error);
+        return {
+            statusCode: 429,
+            errorType: 'rate_limit_error',
+            errorMessage,
+            param: null,
+            code: 'rate_limit_exceeded'
+        };
+    }
+    if (error?.message?.includes('All accounts are invalid') || error?.message === 'No accounts available') {
+        return {
+            statusCode: 503,
+            errorType: 'api_error',
+            errorMessage: error.message,
+            param: null,
+            code: 'no_accounts_available'
+        };
+    }
+    if (error?.message?.startsWith('API error 403:')) {
+        return {
+            statusCode: 403,
+            errorType: 'permission_error',
+            errorMessage: error.message,
+            param: null,
+            code: 'permission_denied'
+        };
+    }
+    if (error?.message?.startsWith('API error 404:')) {
+        return {
+            statusCode: 404,
+            errorType: 'not_found_error',
+            errorMessage: error.message,
+            param: null,
+            code: 'not_found'
+        };
+    }
+    const { statusCode, errorType, errorMessage } = parseError(error);
+    return { statusCode, errorType, errorMessage, param: null, code: null };
+}
+
+/**
+ * Shared runner for /v1/images/* and /api/images/* endpoints.
+ */
+async function executeImageRequest(req, res, buildInput) {
+    const clientGone = new AbortController();
+    const onClose = () => {
+        if (!res.writableFinished) clientGone.abort(new ClientDisconnectedError());
+    };
+    res.on('close', onClose);
+
+    try {
+        if (getBackend() === 'agy') {
+            return res.status(501).json({
+                error: {
+                    message: 'Image generation is only supported on the cloudcode backend.',
+                    type: 'invalid_request_error',
+                    param: null,
+                    code: 'image_generation_unsupported'
+                }
+            });
+        }
+
+        const rawInput = await buildInput();
+        let requestedModel = typeof rawInput.model === 'string' && rawInput.model.trim()
+            ? rawInput.model.trim()
+            : DEFAULT_IMAGE_MODEL;
+
+        const modelMapping = config.modelMapping || {};
+        if (modelMapping[requestedModel] && modelMapping[requestedModel].mapping) {
+            const targetModel = modelMapping[requestedModel].mapping;
+            logger.info(`[Server] Mapping image model ${requestedModel} -> ${targetModel}`);
+            requestedModel = targetModel;
+        }
+
+        const requestInput = {
+            model: requestedModel,
+            prompt: rawInput.prompt,
+            n: rawInput.n,
+            size: rawInput.size,
+            aspectRatio: rawInput.aspect_ratio ?? rawInput.aspectRatio,
+            imageSize: rawInput.image_size ?? rawInput.imageSize,
+            responseFormat: rawInput.response_format ?? rawInput.responseFormat,
+            images: rawInput.images,
+            mask: rawInput.mask
+        };
+
+        // Validate inputs before initializing the account pool
+        validateImageRequest(requestInput);
+        await ensureInitialized();
+
+        const result = await generateImages(
+            requestInput,
+            accountManager,
+            { fallbackEnabled: FALLBACK_ENABLED, signal: clientGone.signal }
+        );
+
+        usageStats.track(result.model || requestedModel);
+        return res.json(result);
+    } catch (error) {
+        if (error instanceof ClientDisconnectedError || clientGone.signal.aborted) {
+            logger.info(`[API] Client disconnected during ${req.originalUrl}; image request cancelled`);
+            return;
+        }
+
+        logger.error(`[API] Image request error (${req.originalUrl}):`, error);
+        const { statusCode, errorType, errorMessage, param, code } = parseImageError(error);
+        if (!res.headersSent) {
+            return res.status(statusCode).json({
+                error: {
+                    message: errorMessage,
+                    type: errorType,
+                    param,
+                    code
+                }
+            });
+        }
+    } finally {
+        res.off('close', onClose);
+    }
+}
+
+const rawMultipartParser = express.raw({ type: 'multipart/form-data', limit: REQUEST_BODY_LIMIT });
+function parseRawMultipartBody(req, res, next) {
+    if (!req.is('multipart/form-data')) {
+        return res.status(415).json({
+            error: {
+                message: 'Content-Type must be multipart/form-data.',
+                type: 'invalid_request_error',
+                param: null,
+                code: 'unsupported_media_type'
+            }
+        });
+    }
+    rawMultipartParser(req, res, (err) => {
+        if (!err) return next();
+        const isTooLarge = err.type === 'entity.too.large' || err.status === 413;
+        return res.status(isTooLarge ? 413 : 400).json({
+            error: {
+                message: isTooLarge
+                    ? `Request body exceeds maximum allowed size (${REQUEST_BODY_LIMIT}).`
+                    : (err.message || 'Invalid multipart request body.'),
+                type: 'invalid_request_error',
+                param: null,
+                code: isTooLarge ? 'payload_too_large' : 'invalid_request'
+            }
+        });
+    });
+}
+
+function handleImageGeneration(req, res) {
+    return executeImageRequest(req, res, () => req.body || {});
+}
+
+function handleImageEdit(req, res) {
+    return executeImageRequest(req, res, () =>
+        parseMultipartImageEdit(req.body, req.headers['content-type'] || '')
+    );
+}
+
+/**
+ * OpenAI-compatible Image Generation & Edit API (/v1, protected by config.apiKey)
+ * plus matching /api aliases for the WebUI (protected by request guard + WEBUI_PASSWORD,
+ * working whether or not an API key is configured).
+ */
+app.post('/v1/images/generations', handleImageGeneration);
+app.post('/api/images/generations', handleImageGeneration);
+app.post('/v1/images/edits', parseRawMultipartBody, handleImageEdit);
+app.post('/api/images/edits', parseRawMultipartBody, handleImageEdit);
 
 /**
  * Catch-all for unsupported endpoints

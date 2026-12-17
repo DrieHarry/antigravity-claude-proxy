@@ -8,7 +8,7 @@
  * sent to a Gemini model when the client picked another model.
  */
 
-import { getModelFamily } from '../constants.js';
+import { getModelFamily, isImageModel } from '../constants.js';
 
 /**
  * Whether a tool is Anthropic's server-side web_search tool (web_search_20250305, ...)
@@ -62,7 +62,9 @@ function rankSearchModel(id) {
  * @returns {string|null} A Gemini model id, or null when the account has none
  */
 export function pickWebSearchModel(availableModels) {
-    const gemini = [...(availableModels || [])].filter(id => getModelFamily(id) === 'gemini');
+    const gemini = [...(availableModels || [])].filter(
+        id => getModelFamily(id) === 'gemini' && !isImageModel(id)
+    );
     if (gemini.length === 0) return null;
     gemini.sort((a, b) => {
         const ra = rankSearchModel(a);

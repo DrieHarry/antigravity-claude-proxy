@@ -5,6 +5,8 @@
 | `/health`            | GET    | Health check                                                          |
 | `/account-limits`    | GET    | Account status and quota limits (`?format=table` for ASCII table, `?refresh=true` for a fresh check) |
 | `/v1/messages`       | POST   | Anthropic Messages API                                                |
+| `/v1/images/generations` | POST | OpenAI-compatible text-to-image generation (Cloud Code backend; see below) |
+| `/v1/images/edits`   | POST   | OpenAI-compatible multipart image editing (Cloud Code backend; see below) |
 | `/v1/models`         | GET    | List available models, sorted, with each model's token limits         |
 | `/v1/models/:id`     | GET    | One model, in the same format (404 if your accounts don't offer it)   |
 | `/v1/account-quotas` | GET    | Each account's 5-hour and weekly quota per model group (see below)    |
@@ -22,6 +24,14 @@ With the [agy backend](agy-backend.md) selected, `/v1/messages` and `/v1/models`
 | `/api/agy/quota` | GET | Remaining quota by model group |
 | `/api/agy/settings` | POST | `model` and `effort` |
 | `/api/agy/login`, `/api/agy/login/complete`, `/api/agy/login/cancel`, `/api/agy/logout` | POST | Sign in with a pasted code, or out |
+
+## `POST /v1/images/generations` & `POST /v1/images/edits`
+
+OpenAI-compatible image generation and editing backed by Google Cloud Code (`requestType: "image_gen"`). Only available on the `cloudcode` backend (returns HTTP `501` when the `agy` backend is selected). Under `/v1`, both routes are protected by `API_KEY` (`Authorization: Bearer <key>` or `x-api-key`) when configured. Matching WebUI aliases `POST /api/images/generations` and `POST /api/images/edits` share the same handlers under the WebUI request guard and `WEBUI_PASSWORD` (`x-webui-password`), so the dashboard's **Images** tab works whether or not `API_KEY` is set.
+
+- **`POST /v1/images/generations`** (`application/json`): `prompt` (required), `model` (optional, defaults to `gemini-nano-banana-3`; e.g. `gemini-3.1-flash-image`), `size` (`WIDTHxHEIGHT` or `auto`), `aspect_ratio` (`1:1`, `2:3`, `3:2`, `3:4`, `4:3`, `4:5`, `5:4`, `9:16`, `16:9`, `21:9`, or `auto`), `image_size` (`1K`, `2K`, `4K`, or `auto`), `n` (`1`–`4`), and `response_format` (`b64_json` only). When `size`, `aspect_ratio`, and `image_size` are omitted or `auto`, `imageConfig` is omitted so the model chooses its default (or preserves the input aspect ratio on edits).
+- **`POST /v1/images/edits`** (`multipart/form-data`): `prompt` (required), 1–4 uploaded image files in `image` / `image[]` (PNG, JPEG, WebP, or GIF; magic-byte/extension fallback when `Content-Type` is omitted or `application/octet-stream`), optional `mask` file, plus the same optional `model`, `size`, `aspect_ratio`, `image_size`, `n`, and `response_format` fields.
+- **Response:** `{ created, model, output_format, data: [{ b64_json, mime_type, revised_prompt? }] }`. Rate-limit exhaustion returns HTTP `429` (`rate_limit_error`), bare upstream `403`/`404` preserve their status codes, and a `STOP` response containing no image returns HTTP `502` (`no_image_returned`).
 
 ## `GET /v1/account-quotas`
 

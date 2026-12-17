@@ -241,11 +241,30 @@ export function getModelFamily(modelName) {
 }
 
 /**
+ * Default model used by /v1/images/* and /api/images/* when omitted.
+ */
+export const DEFAULT_IMAGE_MODEL = 'gemini-nano-banana-3';
+
+/**
+ * Check if a model is a Cloud Code image-generation model.
+ * Keeps versioned image models (e.g. gemini-3.1-flash-image) visible in
+ * /v1/models and prevents isThinkingModel() from classifying them as thinking.
+ * @param {string} modelName - The model name from the request or catalog
+ * @returns {boolean} True if the model is an enabled image-generation model
+ */
+export function isImageModel(modelName) {
+    const lower = (modelName || '').toLowerCase();
+    if (!lower || lower.endsWith('-disabled')) return false;
+    return /^gemini-nano-banana(?:-|$)/.test(lower) || lower.endsWith('-image');
+}
+
+/**
  * Check if a model supports thinking/reasoning output.
  * @param {string} modelName - The model name from the request
  * @returns {boolean} True if the model supports thinking blocks
  */
 export function isThinkingModel(modelName) {
+    if (isImageModel(modelName)) return false;
     const lower = (modelName || '').toLowerCase();
     // Claude thinking models have "thinking" in the name
     if (lower.includes('claude') && lower.includes('thinking')) return true;
@@ -548,7 +567,9 @@ export default {
     GEMINI_SIGNATURE_CACHE_TTL_MS,
     MODEL_VALIDATION_CACHE_TTL_MS,
     MODEL_LIST_MAX_AGE_MS,
+    DEFAULT_IMAGE_MODEL,
     getModelFamily,
+    isImageModel,
     isThinkingModel,
     OAUTH_CONFIG,
     OAUTH_REDIRECT_URI,

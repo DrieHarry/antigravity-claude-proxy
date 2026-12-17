@@ -205,6 +205,16 @@
                         </svg>
                         <span x-text="$store.global.t('accounts')">Accounts</span>
                     </button>
+                    <button
+                        class="nav-item flex items-center gap-3 px-3 py-2 text-sm font-medium text-gray-400 hover:text-white hover:bg-space-850"
+                        :class="{'active': $store.global.activeTab === 'images'}"
+                        @click="$store.global.activeTab = 'images'">
+                        <svg class="w-[18px] h-[18px]" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75"
+                                d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" />
+                        </svg>
+                        <span x-text="$store.global.t('images')">Images</span>
+                    </button>
                 </nav>
 
                 <div class="nav-section-label mt-7"
@@ -268,6 +278,11 @@
 
             <!-- Accounts -->
             <div x-show="$store.global.activeTab === 'accounts'" x-load-view="'accounts'"
+                x-transition:enter="fade-enter-active" x-transition:enter-start="fade-enter-from"
+                class="w-full"></div>
+
+            <!-- Images -->
+            <div x-show="$store.global.activeTab === 'images'" x-load-view="'images'"
                 x-transition:enter="fade-enter-active" x-transition:enter-start="fade-enter-from"
                 class="w-full"></div>
 
@@ -441,6 +456,7 @@
     <script src="js/components/dashboard/quota-windows.js"></script>
     <script src="js/components/dashboard.js"></script>
     <script src="js/components/models.js"></script>
+    <script src="js/components/images.js"></script>
     <script src="js/components/account-manager.js"></script>
     <script src="js/components/claude-config.js"></script>
     <script src="js/components/model-dropdown.js"></script>
