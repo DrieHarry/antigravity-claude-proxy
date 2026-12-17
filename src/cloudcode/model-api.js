@@ -17,7 +17,10 @@ import { logger } from '../utils/logger.js';
 import { throttledFetch } from '../utils/helpers.js';
 import { recordModels } from './model-registry.js';
 import { fetchQuotaSummary, mapQuotaSummary } from './quota-summary.js';
-import { isAccountBanned, isBanError } from './rate-limit-state.js';
+import { createAccountStatusError, isBanError, isValidationError } from './rate-limit-state.js';
+
+/** Per-request timeout for Cloud Code metadata/quota calls (matches requestQuotaSummary) */
+const REQUEST_TIMEOUT_MS = 30_000;
 
 // Model validation cache
 const modelCache = {
@@ -214,35 +217,51 @@ export async function fetchAvailableModels(token, projectId = null) {
     // Include project ID in body for accurate quota info (per Quotio implementation)
     const body = projectId ? { project: projectId } : {};
 
+    let lastError = null;
+
     for (const endpoint of ANTIGRAVITY_ENDPOINT_FALLBACKS) {
         try {
             const url = `${endpoint}/v1internal:fetchAvailableModels`;
             const response = await throttledFetch(url, {
                 method: 'POST',
                 headers,
-                body: JSON.stringify(body)
+                body: JSON.stringify(body),
+                signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
             });
 
             if (!response.ok) {
-                const errorText = await response.text();
+                const errorText = await response.text().catch(() => '');
                 logger.warn(`[CloudCode] fetchAvailableModels error at ${endpoint}: ${response.status}`);
-                // Detect permanent ToS ban — no point trying other endpoints
-                if (response.status === 403 && isAccountBanned(errorText)) {
-                    throw new Error(`ACCOUNT_BANNED: ${errorText}`);
+                // Detect ToS ban or VALIDATION_REQUIRED — no point trying other endpoints
+                const accountError = createAccountStatusError(response.status, errorText);
+                if (accountError) {
+                    throw accountError;
+                }
+                lastError = Object.assign(
+                    new Error(`Failed to fetch available models: HTTP ${response.status}`),
+                    { status: response.status }
+                );
+                // Any 4xx other than 429 is an account/request refusal — stop trying fallback endpoints
+                if (response.status >= 400 && response.status < 500 && response.status !== 429) {
+                    throw lastError;
                 }
                 continue;
             }
 
             return await response.json();
         } catch (error) {
-            // A ban is the account's own answer: pass it on (it used to be
-            // swallowed here, so the quota check never noticed a ban)
-            if (isBanError(error)) throw error;
+            // Pass account-level errors and non-429 4xx refusals straight through
+            if (isBanError(error) || isValidationError(error)) throw error;
+            if (error?.status >= 400 && error.status < 500 && error.status !== 429) throw error;
+            lastError = error;
             logger.warn(`[CloudCode] fetchAvailableModels failed at ${endpoint}:`, error.message);
         }
     }
 
-    throw new Error('Failed to fetch available models from all endpoints');
+    throw Object.assign(
+        new Error('Failed to fetch available models from all endpoints'),
+        { status: lastError?.status ?? null, cause: lastError || undefined }
+    );
 }
 
 /**
@@ -357,7 +376,9 @@ export async function getModelQuotas(token, projectId = null, deps = {}) {
     const hasClaudeModel = Object.keys(quotas).some((modelId) => getModelFamily(modelId) === 'claude');
     if (projectId && hasClaudeModel) {
         try {
-            const summary = await fetchSummary(token, projectId);
+            const summary = deps.accountKey
+                ? await fetchSummary(token, projectId, { accountKey: deps.accountKey })
+                : await fetchSummary(token, projectId);
             return applyQuotaSummaryToModels(quotas, mapQuotaSummary(summary));
         } catch (error) {
             logger.debug(`[CloudCode] Could not overlay quota summary onto Claude models: ${error.message}`);
@@ -415,15 +436,21 @@ export async function getSubscriptionTier(token) {
                 body: JSON.stringify({
                     metadata: CLIENT_METADATA,
                     mode: 1
-                })
+                }),
+                signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
             });
 
             if (!response.ok) {
                 const errorText = await response.text().catch(() => '');
                 logger.warn(`[CloudCode] loadCodeAssist error at ${endpoint}: ${response.status}`);
-                // Detect permanent ToS ban — no point trying other endpoints
-                if (response.status === 403 && isAccountBanned(errorText)) {
-                    throw new Error(`ACCOUNT_BANNED: ${errorText}`);
+                // Detect ToS ban or VALIDATION_REQUIRED — no point trying other endpoints
+                const accountError = createAccountStatusError(response.status, errorText);
+                if (accountError) {
+                    throw accountError;
+                }
+                // Any other 4xx except 429 is an account/request refusal — stop trying fallback endpoints
+                if (response.status >= 400 && response.status < 500 && response.status !== 429) {
+                    break;
                 }
                 continue;
             }
@@ -483,8 +510,8 @@ export async function getSubscriptionTier(token) {
 
             return { tier, projectId };
         } catch (error) {
-            // Pass a ban on instead of falling back to the default tier
-            if (isBanError(error)) throw error;
+            // Pass a ban or verification requirement on instead of falling back to the default tier
+            if (isBanError(error) || isValidationError(error)) throw error;
             logger.warn(`[CloudCode] loadCodeAssist failed at ${endpoint}:`, error.message);
         }
     }

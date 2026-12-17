@@ -404,7 +404,13 @@ export class AccountManager {
      */
     async getProjectForAccount(account, token) {
         // Pass onSave callback to persist managedProjectId in refresh token
-        return fetchProject(account, token, this.#projectCache, () => this.saveToDisk());
+        return fetchProject(
+            account,
+            token,
+            this.#projectCache,
+            () => this.saveToDisk(),
+            (email, reason, verifyUrl = null) => this.markInvalid(email, reason, verifyUrl)
+        );
     }
 
     /**

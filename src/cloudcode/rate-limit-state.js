@@ -156,6 +156,35 @@ export function isBanError(error) {
 }
 
 /**
+ * Whether an error is a 403 VALIDATION_REQUIRED / account verification error
+ * reported on a model list, tier, or project discovery call
+ * (message starts with VALIDATION_REQUIRED:).
+ * @param {*} error
+ * @returns {boolean}
+ */
+export function isValidationError(error) {
+    return typeof error?.message === 'string' && error.message.startsWith('VALIDATION_REQUIRED:');
+}
+
+/**
+ * Classify a 403 response body as either ACCOUNT_BANNED or VALIDATION_REQUIRED.
+ * Returns a structured Error (with `status: 403` and optional `verifyUrl`) or null.
+ * @param {number} status - HTTP status code
+ * @param {string} errorText - Raw error body
+ * @returns {Error|null}
+ */
+export function createAccountStatusError(status, errorText) {
+    if (status === 403 && isAccountBanned(errorText)) {
+        return Object.assign(new Error(`ACCOUNT_BANNED: ${errorText}`), { status: 403 });
+    }
+    if (status === 403 && isValidationRequired(errorText)) {
+        const verifyUrl = extractVerificationUrl(errorText);
+        return Object.assign(new Error(`VALIDATION_REQUIRED: ${errorText}`), { status: 403, verifyUrl });
+    }
+    return null;
+}
+
+/**
  * Detect if 429 error is due to model capacity (not user quota).
  * Capacity issues should retry on same account with shorter delay.
  * @param {string} errorText - Error message from API
@@ -209,4 +238,4 @@ setInterval(() => {
             rateLimitStateByAccountModel.delete(key);
         }
     }
-}, 60000);
+}, 60000).unref?.();

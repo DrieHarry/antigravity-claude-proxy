@@ -33,6 +33,8 @@ import {
     isValidationRequired,
     extractVerificationUrl,
     isAccountBanned,
+    isBanError,
+    isValidationError,
     calculateSmartBackoff
 } from './rate-limit-state.js';
 import crypto from 'crypto';
@@ -468,11 +470,11 @@ export async function* sendMessageStream(anthropicRequest, accountManager, fallb
                 logger.warn(`[CloudCode] Account ${account.email} has invalid credentials, trying next...`);
                 continue;
             }
-            if (isAccountForbiddenError(error)) {
-                // 403 VALIDATION_REQUIRED / PERMISSION_DENIED - account-level error
-                // Already marked with cooldown, notify strategy and rotate to next account
+            if (isAccountForbiddenError(error) || isBanError(error) || isValidationError(error)) {
+                // 403 VALIDATION_REQUIRED / ACCOUNT_BANNED - account-level error
+                // Already marked invalid, notify strategy and rotate to next account
                 accountManager.notifyFailure(account, model);
-                logger.warn(`[CloudCode] Account ${account.email} forbidden (403 VALIDATION_REQUIRED), trying next...`);
+                logger.warn(`[CloudCode] Account ${account.email} forbidden (${isBanError(error) ? 'ACCOUNT_BANNED' : '403 VALIDATION_REQUIRED'}), trying next...`);
                 continue;
             }
             // Handle 5xx errors

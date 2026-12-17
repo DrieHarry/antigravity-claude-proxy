@@ -13,11 +13,11 @@
  */
 
 import { getSubscriptionTier, getModelQuotas } from '../cloudcode/model-api.js';
-import { isBanError } from '../cloudcode/rate-limit-state.js';
+import { isBanError, isValidationError, extractVerificationUrl } from '../cloudcode/rate-limit-state.js';
 import { logger } from '../utils/logger.js';
-import { BANNED_REASON } from './rate-limits.js';
+import { BANNED_REASON, VALIDATION_REQUIRED_REASON } from './rate-limits.js';
 
-export { BANNED_REASON };
+export { BANNED_REASON, VALIDATION_REQUIRED_REASON };
 
 /**
  * Fetch an account's subscription tier and per-model quota from Google and
@@ -27,7 +27,7 @@ export { BANNED_REASON };
  * @param {Object} accountManager - AccountManager instance
  * @param {Object} account - Account object (mutated)
  * @param {Object} [deps] - Overridable fetchers (tests)
- * @returns {Promise<{status: 'ok'|'banned'|'error', quotas?: Object, error?: string}>}
+ * @returns {Promise<{status: 'ok'|'banned'|'invalid'|'error', quotas?: Object, error?: string, verifyUrl?: string|null, statusCode?: number|null}>}
  */
 export async function refreshAccountQuota(accountManager, account, deps = {}) {
     const fetchTier = deps.getSubscriptionTier || getSubscriptionTier;
@@ -35,8 +35,8 @@ export async function refreshAccountQuota(accountManager, account, deps = {}) {
     try {
         const token = await accountManager.getTokenForAccount(account);
         const subscription = await fetchTier(token);
-        // Fetch quotas with project ID for accurate quota info
-        const quotas = await fetchQuotas(token, subscription.projectId);
+        // Fetch quotas with project ID for accurate quota info (key summary cache by account email)
+        const quotas = await fetchQuotas(token, subscription.projectId, { accountKey: account.email });
 
         account.subscription = {
             tier: subscription.tier,
@@ -60,9 +60,14 @@ export async function refreshAccountQuota(accountManager, account, deps = {}) {
         // saved mark (banned accounts aren't refreshed at all).
         if (isBanError(error)) {
             accountManager.markInvalid(account.email, BANNED_REASON);
-            return { status: 'banned', error: BANNED_REASON };
+            return { status: 'banned', error: BANNED_REASON, statusCode: 403 };
         }
-        return { status: 'error', error: error.message };
+        if (isValidationError(error)) {
+            const verifyUrl = error.verifyUrl ?? extractVerificationUrl(error.message);
+            accountManager.markInvalid(account.email, VALIDATION_REQUIRED_REASON, verifyUrl);
+            return { status: 'invalid', error: VALIDATION_REQUIRED_REASON, verifyUrl, statusCode: 403 };
+        }
+        return { status: 'error', error: error.message, statusCode: error.status ?? null };
     }
 }
 
@@ -76,6 +81,7 @@ export class ModelCatalogRefresher {
     #initialDelayMs;
     #deps;
     #isActive;
+    #onAccountRefreshed;
     #timer = null;
     #startTimer = null;
     #running = null;
@@ -88,6 +94,7 @@ export class ModelCatalogRefresher {
      * @param {number} [options.initialDelayMs] - Delay before the first pass after start()
      * @param {Object} [options.deps] - Overridable fetchers (tests)
      * @param {() => boolean} [options.isActive] - False while the pool is not in use
+     * @param {(account: Object, result: Object) => void} [options.onAccountRefreshed] - Optional callback after each account refresh
      */
     constructor(accountManager, options = {}) {
         this.#accountManager = accountManager;
@@ -96,6 +103,7 @@ export class ModelCatalogRefresher {
         this.#initialDelayMs = options.initialDelayMs ?? 3000;
         this.#deps = options.deps || {};
         this.#isActive = options.isActive || (() => true);
+        this.#onAccountRefreshed = options.onAccountRefreshed || null;
     }
 
     /**
@@ -138,6 +146,7 @@ export class ModelCatalogRefresher {
                     }
                     first = false;
                     const r = await refreshAccountQuota(this.#accountManager, account, this.#deps);
+                    this.#onAccountRefreshed?.(account, r);
                     if (r.status === 'ok') {
                         result.refreshed++;
                         logger.debug(`[ModelCatalog] ${account.email}: ${Object.keys(r.quotas || {}).length} models`);

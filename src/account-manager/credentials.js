@@ -18,7 +18,40 @@ import { logger } from '../utils/logger.js';
 import { isNetworkError, throttledFetch } from '../utils/helpers.js';
 import { onboardUser, getDefaultTierId } from './onboarding.js';
 import { parseTierId } from '../cloudcode/model-api.js';
-import { hasLastingInvalidMark } from './rate-limits.js';
+import {
+    createAccountStatusError,
+    isBanError,
+    isValidationError,
+    extractVerificationUrl
+} from '../cloudcode/rate-limit-state.js';
+import {
+    hasLastingInvalidMark,
+    BANNED_REASON,
+    VALIDATION_REQUIRED_REASON
+} from './rate-limits.js';
+
+/** Per-request timeout for loadCodeAssist calls (matches requestQuotaSummary) */
+const REQUEST_TIMEOUT_MS = 30_000;
+
+/**
+ * Mark an account invalid if `error` is ACCOUNT_BANNED or VALIDATION_REQUIRED.
+ * @param {Error} error
+ * @param {Object} account
+ * @param {Function|null} onInvalid
+ * @returns {boolean} True if error was an account status error
+ */
+function markAccountStatusError(error, account, onInvalid) {
+    if (isBanError(error)) {
+        onInvalid?.(account.email, BANNED_REASON);
+        return true;
+    }
+    if (isValidationError(error)) {
+        const verifyUrl = error.verifyUrl ?? extractVerificationUrl(error.message);
+        onInvalid?.(account.email, VALIDATION_REQUIRED_REASON, verifyUrl);
+        return true;
+    }
+    return false;
+}
 
 // Track accounts currently fetching subscription to avoid duplicate calls
 const subscriptionFetchInProgress = new Set();
@@ -31,7 +64,7 @@ const subscriptionFetchInProgress = new Set();
  * @param {Object} account - Account object
  * @param {Function} [onSave] - Callback to save account changes
  */
-async function fetchAndSaveSubscription(token, account, onSave) {
+async function fetchAndSaveSubscription(token, account, onSave, onInvalid = null) {
     // Avoid duplicate fetches for the same account
     if (subscriptionFetchInProgress.has(account.email)) {
         return;
@@ -49,6 +82,9 @@ async function fetchAndSaveSubscription(token, account, onSave) {
             logger.info(`[AccountManager] Updated subscription tier for ${account.email}: ${subscription.tier}`);
         }
     } catch (e) {
+        if (markAccountStatusError(e, account, onInvalid)) {
+            throw e;
+        }
         logger.debug(`[AccountManager] Subscription fetch failed for ${account.email}: ${e.message}`);
     } finally {
         subscriptionFetchInProgress.delete(account.email);
@@ -129,9 +165,10 @@ export async function getTokenForAccount(account, tokenCache, onInvalid, onSave)
  * @param {string} token - OAuth access token
  * @param {Map} projectCache - Project cache map
  * @param {Function} [onSave] - Callback to save account changes
+ * @param {Function} [onInvalid] - Callback when account is banned or requires verification (email, reason, verifyUrl)
  * @returns {Promise<string>} Project ID
  */
-export async function getProjectForAccount(account, token, projectCache, onSave = null) {
+export async function getProjectForAccount(account, token, projectCache, onSave = null, onInvalid = null) {
     // Check cache first
     const cached = projectCache.get(account.email);
     if (cached) {
@@ -143,27 +180,34 @@ export async function getProjectForAccount(account, token, projectCache, onSave 
 
     // If we have a managedProjectId in the refresh token, use it
     if (parts.managedProjectId) {
-        projectCache.set(account.email, parts.managedProjectId);
         // If subscription is missing/unknown, fetch it now (blocking)
         if (!account.subscription || account.subscription.tier === 'unknown') {
-            await fetchAndSaveSubscription(token, account, onSave);
+            await fetchAndSaveSubscription(token, account, onSave, onInvalid);
         }
+        projectCache.set(account.email, parts.managedProjectId);
         return parts.managedProjectId;
     }
 
     // Legacy: check account.projectId for backward compatibility
     if (account.projectId) {
-        projectCache.set(account.email, account.projectId);
         // If subscription is missing/unknown, fetch it now (blocking)
         if (!account.subscription || account.subscription.tier === 'unknown') {
-            await fetchAndSaveSubscription(token, account, onSave);
+            await fetchAndSaveSubscription(token, account, onSave, onInvalid);
         }
+        projectCache.set(account.email, account.projectId);
         return account.projectId;
     }
 
     // Discover managed project, passing projectId for metadata.duetProject
     // Reference: opencode-antigravity-auth - discoverProject handles fallback internally
-    const { project, subscription } = await discoverProject(token, parts.projectId);
+    let discovered;
+    try {
+        discovered = await discoverProject(token, parts.projectId);
+    } catch (error) {
+        markAccountStatusError(error, account, onInvalid);
+        throw error;
+    }
+    const { project, subscription } = discovered;
 
     // Store managedProjectId back in refresh token (if we got a real project)
     if (project && project !== DEFAULT_PROJECT_ID) {
@@ -239,13 +283,22 @@ export async function discoverProject(token, projectId = undefined) {
                     'Content-Type': 'application/json',
                     ...LOAD_CODE_ASSIST_HEADERS
                 },
-                body: JSON.stringify({ metadata, mode: 1 })
+                body: JSON.stringify({ metadata, mode: 1 }),
+                signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
             });
 
             if (!response.ok) {
-                const errorText = await response.text();
+                const errorText = await response.text().catch(() => '');
                 lastError = `${response.status} - ${errorText}`;
                 logger.debug(`[AccountManager] loadCodeAssist failed at ${endpoint}: ${lastError}`);
+                const accountError = createAccountStatusError(response.status, errorText);
+                if (accountError) {
+                    throw accountError;
+                }
+                // Any other 4xx except 429 is an account/request refusal — stop trying fallback endpoints
+                if (response.status >= 400 && response.status < 500 && response.status !== 429) {
+                    break;
+                }
                 continue;
             }
 
@@ -272,6 +325,7 @@ export async function discoverProject(token, projectId = undefined) {
             logger.debug(`[AccountManager] Tier data for onboarding: paidTier=${JSON.stringify(data.paidTier)}, currentTier=${JSON.stringify(data.currentTier)}, allowedTiers=${JSON.stringify(data.allowedTiers?.map(t => ({ id: t?.id, isDefault: t?.isDefault })))}`);
             break;
         } catch (error) {
+            if (isBanError(error) || isValidationError(error)) throw error;
             lastError = error.message;
             logger.debug(`[AccountManager] loadCodeAssist error at ${endpoint}:`, error.message);
         }

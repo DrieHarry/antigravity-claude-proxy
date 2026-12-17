@@ -206,6 +206,9 @@ export function markRateLimited(accounts, email, resetMs = null, modelId) {
 /** The invalid reason saved for a Terms of Service ban */
 export const BANNED_REASON = 'Account banned — Gemini disabled for Terms of Service violation';
 
+/** The invalid reason saved when Google requires account verification (403 VALIDATION_REQUIRED) */
+export const VALIDATION_REQUIRED_REASON = 'Account requires verification';
+
 /**
  * Whether an invalid reason is a Terms of Service ban. Google disables Gemini
  * for these accounts, and neither a restart nor a token refresh changes that,
