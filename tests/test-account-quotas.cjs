@@ -515,6 +515,193 @@ async function runTests() {
         assertEqual(throws, 1, 'the second call did not load again');
     });
 
+    await test('the fresh cache backs off progressively on errors and pauses 24h on 401/403 refusals', async () => {
+        const HOUR = 60 * MIN;
+        const clock = { at: 0 };
+        const cache = createFreshCache({
+            ttlMs: 5 * MIN,
+            minRefreshMs: MIN,
+            errorTtlMs: MIN,
+            maxErrorTtlMs: 6 * HOUR,
+            refusedTtlMs: 24 * HOUR,
+            isFailure: r => r.status !== 'ok',
+            isRefused: r => r?.statusCode === 401 || r?.statusCode === 403,
+            now: () => clock.at
+        });
+
+        let errLoads = 0;
+        const fail503 = async () => { errLoads++; return { status: 'error', error: 'HTTP 503', statusCode: 503 }; };
+        // Consecutive 503s: back off 1m, 2m, 4m
+        await cache.get('flaky', fail503);
+        assertEqual(errLoads, 1);
+        clock.at += 59_000;
+        await cache.get('flaky', fail503);
+        assertEqual(errLoads, 1, 'within 1m backoff');
+        clock.at += 2_000;
+        await cache.get('flaky', fail503);
+        assertEqual(errLoads, 2, 'retried after 1m');
+        clock.at += 119_000;
+        await cache.get('flaky', fail503);
+        assertEqual(errLoads, 2, 'within 2m progressive backoff');
+        clock.at += 2_000;
+        await cache.get('flaky', fail503);
+        assertEqual(errLoads, 3, 'retried after 2m');
+
+        // 403 refusal: paused for 24h and refresh: true cannot lift it early
+        let refusedLoads = 0;
+        const fail403 = async () => { refusedLoads++; return { status: 'error', error: 'HTTP 403', statusCode: 403 }; };
+        await cache.get('refused', fail403);
+        assertEqual(refusedLoads, 1);
+        clock.at += 12 * HOUR;
+        await cache.get('refused', fail403);
+        await cache.get('refused', fail403, { refresh: true });
+        assertEqual(refusedLoads, 1, 'still paused at 12h even with refresh: true');
+        clock.at += 12 * HOUR + 1_000;
+        await cache.get('refused', fail403);
+        assertEqual(refusedLoads, 2, 'retried after 24h');
+
+        // delete() clears the refusal immediately (e.g. explicit per-account refresh)
+        cache.delete('refused');
+        await cache.get('refused', fail403);
+        assertEqual(refusedLoads, 3, 'delete cleared pause');
+    });
+
+    await test('reporter does not call getTokenForAccount/getProjectForAccount while summary is cached or paused', async () => {
+        const clock = { at: 10_000_000 };
+        let tokenCalls = 0;
+        let projectCalls = 0;
+        let requestCalls = 0;
+        let mode = 'ok';
+
+        const accounts = [{ email: 'cached@example.com', enabled: true }, { email: 'paused@example.com', enabled: true }];
+        const accountManager = {
+            getAllAccounts: () => accounts,
+            getTokenForAccount: async (acc) => { tokenCalls++; return `tok-${acc.email}`; },
+            getProjectForAccount: async (acc) => { projectCalls++; return `proj-${acc.email}`; }
+        };
+        const fetcher = createQuotaSummaryFetcher({
+            now: () => clock.at,
+            request: async (token) => {
+                requestCalls++;
+                if (token === 'tok-paused@example.com' || mode === 'fail403') throw failWith(403);
+                return SUMMARY;
+            }
+        });
+        const reporter = createAccountQuotaReporter({
+            accountManager,
+            fetchSummary: fetcher,
+            now: () => clock.at
+        });
+
+        const first = await reporter.getAccountQuotas();
+        assertEqual(first.accounts.map(a => a.status), ['ok', 'error']);
+        assertEqual([tokenCalls, projectCalls, requestCalls], [2, 2, 2], 'initial fetch resolves credentials once per account');
+
+        // Advance past reporter's 60 s ttlMs (and past 5 min token TTL), well inside 15 min freshMs & 24 h refusedMs
+        clock.at += 6 * MIN;
+        const second = await reporter.getAccountQuotas();
+        assertEqual(second.accounts.map(a => a.status), ['ok', 'error']);
+        assertEqual([tokenCalls, projectCalls, requestCalls], [2, 2, 2], 'no token/project/Google calls while cached or paused');
+
+        // Even refresh=true must not refresh token/project for the 403-paused account
+        const beforeRefresh = { tokenCalls, projectCalls, requestCalls };
+        await reporter.getAccountQuotas({ refresh: true });
+        assertEqual(
+            [tokenCalls - beforeRefresh.tokenCalls, projectCalls - beforeRefresh.projectCalls, requestCalls - beforeRefresh.requestCalls],
+            [1, 1, 1],
+            'only the non-refused account resolved credentials on refresh'
+        );
+    });
+
+    await test('shared projectId across two accounts does not collide in quota summary fetcher', async () => {
+        const clock = { at: 20_000_000 };
+        const SHARED_PROJECT = 'rising-fact-p41fc';
+        const accounts = [
+            { email: 'a@example.com', enabled: true },
+            { email: 'b@example.com', enabled: true }
+        ];
+        const accountManager = {
+            getAllAccounts: () => accounts,
+            getTokenForAccount: async (acc) => `tok-${acc.email}`,
+            getProjectForAccount: async () => SHARED_PROJECT
+        };
+        const fetcher = createQuotaSummaryFetcher({
+            now: () => clock.at,
+            request: async (token) => {
+                if (token === 'tok-a@example.com') throw failWith(403);
+                return SUMMARY;
+            }
+        });
+        const reporter = createAccountQuotaReporter({
+            accountManager,
+            fetchSummary: fetcher,
+            now: () => clock.at
+        });
+
+        const reply = await reporter.getAccountQuotas();
+        assertEqual(reply.accounts[0].status, 'error', 'account A refused');
+        assertEqual(reply.accounts[1].status, 'ok', 'account B unaffected despite sharing projectId');
+        assertEqual(reply.accounts[1].groups.length, 2, 'account B got its own quota groups');
+
+        // Direct fetchSummary with accountKey also isolates shared projectId
+        let directCalls = 0;
+        const directFetcher = createQuotaSummaryFetcher({
+            now: () => clock.at,
+            request: async (token) => {
+                directCalls++;
+                if (token === 'tok-1') throw failWith(403);
+                return { groups: [{ displayName: 'OK', buckets: [{ bucketId: '3p-5h', window: '5h', remainingFraction: 0.9 }] }] };
+            }
+        });
+        await directFetcher('tok-1', SHARED_PROJECT, { accountKey: 'one@example.com' }).catch(() => {});
+        const res = await directFetcher('tok-2', SHARED_PROJECT, { accountKey: 'two@example.com' });
+        assertEqual(directCalls, 2);
+        assertEqual(res.groups[0].displayName, 'OK');
+    });
+
+    await test('401/403 quota-summary refusal pauses persist across restarts and expire after 24h', async () => {
+        const fs = require('fs');
+        const os = require('os');
+        const path = require('path');
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'quota-pause-test-'));
+        const persistPath = path.join(tmpDir, 'quota-summary-pauses.json');
+        const clock = { at: 30_000_000 };
+
+        try {
+            let calls1 = 0;
+            const fetcher1 = createQuotaSummaryFetcher({
+                now: () => clock.at,
+                persistPath,
+                request: async () => { calls1++; throw failWith(403); }
+            });
+            await fetcher1('tok', 'proj', { accountKey: 'refused@example.com' }).catch(() => {});
+            assertEqual(calls1, 1);
+            assert(fs.existsSync(persistPath), 'pause file written');
+
+            // Simulate process restart 2 hours later with a brand-new fetcher instance
+            clock.at += 2 * 60 * MIN;
+            let calls2 = 0;
+            const fetcher2 = createQuotaSummaryFetcher({
+                now: () => clock.at,
+                persistPath,
+                request: async () => { calls2++; return SUMMARY; }
+            });
+            const err = await fetcher2('tok', 'proj', { accountKey: 'refused@example.com' }).then(() => null, e => e);
+            assert(err && /HTTP 403/.test(err.message) && /not asked again/.test(err.message), `expected persisted pause, got ${err?.message}`);
+            assertEqual(calls2, 0, 'new instance did not call Google while persisted pause active');
+
+            // Advance past 24 hours: pause expires and request succeeds
+            clock.at += 23 * 60 * MIN;
+            const ok = await fetcher2('tok', 'proj', { accountKey: 'refused@example.com' });
+            assertEqual(calls2, 1, 'asked again after persisted 24h pause expired');
+            assertEqual(ok.groups.length, 2);
+            const persistedAfter = JSON.parse(fs.readFileSync(persistPath, 'utf8'));
+            assert(!('refused@example.com' in persistedAfter), 'cleared from disk after recovery');
+        } finally {
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+    });
+
     console.log('\n' + '═'.repeat(60));
     console.log(`Tests completed: ${passed} passed, ${failed} failed`);
 
