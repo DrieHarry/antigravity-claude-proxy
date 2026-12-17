@@ -3,7 +3,7 @@
 | Endpoint             | Method | Description                                                           |
 | -------------------- | ------ | --------------------------------------------------------------------- |
 | `/health`            | GET    | Health check                                                          |
-| `/account-limits`    | GET    | Account status and quota limits (add `?format=table` for ASCII table) |
+| `/account-limits`    | GET    | Account status and quota limits (`?format=table` for ASCII table, `?refresh=true` for a fresh check) |
 | `/v1/messages`       | POST   | Anthropic Messages API                                                |
 | `/v1/models`         | GET    | List available models, sorted, with each model's token limits         |
 | `/v1/models/:id`     | GET    | One model, in the same format (404 if your accounts don't offer it)   |
@@ -29,9 +29,9 @@ Reports each account's quota pools: the 5-hour and the weekly window of each mod
 
 It lists account emails, so when no API key is set it is not left open like the rest of `/v1`: it then gets the same protection as `/account-limits`: no cross-origin browser requests, and requests from this machine only unless a WebUI password is set, in which case the password must be sent (`x-webui-password` header). Set an API key to read it from another machine with the key instead.
 
-Google is asked about an account at most once every 15 minutes, however often this endpoint, `/health` or the dashboard is polled; they share one cached answer. After a 401 or 403 the account is not asked again for 24 hours (its `status` is `error` meanwhile), and other errors back off from 15 minutes, doubling up to 6 hours. The dashboard refreshes every 5 minutes. To look now, add `?refresh=true` (the dashboard's refresh button does): Google is then asked at once, but still at most once a minute per account, and an account that Google refused (401/403) stays paused for its 24 hours.
+Google is asked about an account at most once every 15 minutes, however often this endpoint, `/health`, `/account-limits` or the dashboard is polled; they share one cached answer keyed per account. After a 401 or 403 the account is not asked again for 24 hours (its `status` is `error` meanwhile, and the pause persists across restarts), and other errors back off from 15 minutes, doubling up to 6 hours. The dashboard refreshes every 5 minutes (paused while the tab is hidden). To look now, add `?refresh=true` (the dashboard's refresh button does): Google is then asked at once, but still at most once a minute per account, and an account that Google refused (401/403) stays paused for its 24 hours.
 
-`GET /health` reads each account's model quotas from Google too. It reuses them for 5 minutes, so an uptime monitor can probe it often; `GET /health?refresh=true` reads them again, at most once a minute.
+`GET /health` and `GET /account-limits` share one 5-minute per-account quota cache, skip disabled accounts without calling Google, pause non-ban 401/403 refusals for 24 hours, and back off other errors progressively. Add `?refresh=true` (the WebUI's manual refresh button does) to force a fresh check, throttled to once per minute per account.
 
 Each account also has `models`: the sorted ids of the models it serves (from its model catalog, read at reply time, not cached), or `null` when the list is unknown (missing, empty, never checked, or older than the routing freshness limit); use it to count remaining quota only over accounts that serve your model.
 
@@ -92,4 +92,4 @@ curl -H "x-api-key: $API_KEY" http://localhost:8080/v1/account-quotas
 - `status`: `ok`; `disabled` (account turned off, not fetched); `invalid` (the proxy marked the account invalid, not fetched; `error` gives the reason); `error` (the fetch failed; `error` is a short message).
 - `tier`: the subscription tier the proxy knows for the account, or `null`.
 - `remainingFraction` is 0-1. `resetTime` is an ISO time or `null`. A window that Google does not report is left out.
-- Each account's result (also a failed one) is cached for 60 seconds, so frequent polls cost one Google call per account per minute. Accounts are fetched in parallel, and one account's failure does not fail the reply.
+- Each account's reply is cached for 60 seconds, while upstream Google quota-summary calls are cached for 15 minutes per account (and paused 24 hours on 401/403, persisted across restarts) without triggering OAuth token refreshes while cached or paused. Accounts are fetched in parallel, and one account's failure does not fail the reply.

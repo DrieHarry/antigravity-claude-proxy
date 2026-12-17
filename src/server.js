@@ -8,9 +8,9 @@ import express from 'express';
 import cors from 'cors';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { sendMessage, sendMessageStream, listModels, retrieveModel, getModelQuotas, isValidModel, getAvailableModelIds } from './cloudcode/index.js';
+import { sendMessage, sendMessageStream, listModels, retrieveModel, isValidModel, getAvailableModelIds } from './cloudcode/index.js';
 import { resolveModelAlias } from './cloudcode/model-resolver.js';
-import { createAccountQuotaReporter } from './cloudcode/quota-summary.js';
+import { createAccountQuotaReporter, fetchQuotaSummary } from './cloudcode/quota-summary.js';
 import { createFreshCache } from './utils/fresh-cache.js';
 import { mountWebUI } from './webui/index.js';
 import { createRequestGuard, isAdminPath, safeEqual, toList } from './utils/request-guard.js';
@@ -24,8 +24,7 @@ import { ClientDisconnectedError } from './errors.js';
 import { firstEvent, writeEvents } from './utils/stream-response.js';
 import { AccountManager } from './account-manager/index.js';
 import { refreshAccountQuota, ModelCatalogRefresher } from './account-manager/model-catalog.js';
-import { isBanned, BANNED_REASON } from './account-manager/rate-limits.js';
-import { isBanError } from './cloudcode/rate-limit-state.js';
+import { isBanned } from './account-manager/rate-limits.js';
 import { clearAllSignatureCaches } from './format/signature-cache.js';
 import { geminiOutputSchema, assertGeminiStructuredResponse } from './format/structured-output.js';
 import { getBackend, onBackendLeft, overrideBackend, backendArgument, BACKENDS } from './backend.js';
@@ -95,7 +94,16 @@ function guardAccountQuotasWithoutApiKey(req, res, next) {
 const modelCatalog = new ModelCatalogRefresher(accountManager, {
     intervalMs: config.modelCatalogRefreshMs ?? 30 * 60 * 1000,
     // The agy backend leaves the account pool alone.
-    isActive: () => getBackend() === 'cloudcode'
+    isActive: () => getBackend() === 'cloudcode',
+    onAccountRefreshed: (account, result) => {
+        if (result.status === 'ok') {
+            accountQuotaCache.seed(account.email, {
+                status: 'ok',
+                quotas: result.quotas,
+                subscription: account.subscription || { tier: 'unknown', projectId: null }
+            });
+        }
+    }
 });
 
 // Track initialization status
@@ -226,7 +234,7 @@ app.use((req, res, next) => {
 });
 
 // Mount WebUI (optional web interface for account management)
-mountWebUI(app, __dirname, accountManager);
+mountWebUI(app, __dirname, accountManager, { onAccountReset: invalidateAccountCaches });
 
 /**
  * Parse error message to extract error type, status code, and user-friendly message
@@ -334,40 +342,93 @@ app.post('/test/clear-signature-cache', (req, res) => {
     res.json({ success: true, message: 'All signature caches cleared' });
 });
 
-// Quotas shown by /health: reused for 5 minutes, and a ?refresh=true waits 60 s since the last read
-const HEALTH_QUOTA_TTL_MS = 5 * 60 * 1000;
-const HEALTH_QUOTA_REFRESH_MIN_MS = 60 * 1000;
-const healthQuotas = createFreshCache({
-    ttlMs: HEALTH_QUOTA_TTL_MS,
-    minRefreshMs: HEALTH_QUOTA_REFRESH_MIN_MS,
-    isFailure: result => result.error !== undefined
+// Per-account model quotas & subscription shared by /health and /account-limits (#435).
+// Good results are reused for 5 min; ?refresh=true waits at least 60 s since the last load.
+// Non-ban 401/403 refusals pause for 24 h; other errors back off progressively from 1 min up to 6 h.
+export const ACCOUNT_QUOTA_TTL_MS = 5 * 60 * 1000;
+export const ACCOUNT_QUOTA_REFRESH_MIN_MS = 60 * 1000;
+export const ACCOUNT_QUOTA_ERROR_BASE_MS = 60 * 1000;
+export const ACCOUNT_QUOTA_ERROR_MAX_MS = 6 * 60 * 60 * 1000;
+export const ACCOUNT_QUOTA_REFUSED_MS = 24 * 60 * 60 * 1000;
+
+function isQuotaAuthRefusal(result, error) {
+    const code = result?.statusCode ?? error?.status ?? null;
+    if (code === 401 || code === 403) return true;
+    const msg = String(result?.error || error?.message || '');
+    return /\bHTTP (401|403)\b/.test(msg);
+}
+
+export const accountQuotaCache = createFreshCache({
+    ttlMs: ACCOUNT_QUOTA_TTL_MS,
+    minRefreshMs: ACCOUNT_QUOTA_REFRESH_MIN_MS,
+    errorTtlMs: ACCOUNT_QUOTA_ERROR_BASE_MS,
+    maxErrorTtlMs: ACCOUNT_QUOTA_ERROR_MAX_MS,
+    refusedTtlMs: ACCOUNT_QUOTA_REFUSED_MS,
+    isFailure: result => result.status !== 'ok',
+    isRefused: (result, error) => result?.status === 'error' && isQuotaAuthRefusal(result, error)
 });
 
-/** One account's model quotas as /health lists them, or its error */
-async function loadHealthQuotas(account) {
-    try {
-        const token = await accountManager.getTokenForAccount(account);
-        const projectId = account.subscription?.projectId || null;
-        const quotas = await getModelQuotas(token, projectId);
+/** Tracks explicit invalidation timestamps so stale disk/account.quota data isn't re-seeded after manual account reset */
+const accountInvalidatedAt = new Map();
 
-        // Format quotas for readability
-        const models = {};
-        for (const [modelId, info] of Object.entries(quotas)) {
-            models[modelId] = {
-                remaining: info.remainingFraction !== null ? `${Math.round(info.remainingFraction * 100)}%` : 'N/A',
-                remainingFraction: info.remainingFraction,
-                resetTime: info.resetTime || null
-            };
-        }
-        return { models };
-    } catch (error) {
-        // Google refused with its ToS ban message: mark the account, as a chat request would
-        if (isBanError(error)) {
-            accountManager.markInvalid(account.email, BANNED_REASON);
-            return { error: BANNED_REASON };
-        }
-        return { error: error.message };
+/**
+ * Invalidate cached quota/summary state for one account (or all accounts when omitted).
+ * Used on explicit per-account refresh, re-auth, deletion, and /refresh-token.
+ * @param {string|null} [email]
+ */
+export function invalidateAccountCaches(email = null) {
+    if (email) {
+        accountInvalidatedAt.set(email, Date.now());
+        accountQuotaCache.delete(email);
+        accountQuotaReporter.invalidate(email);
+        fetchQuotaSummary.delete(email);
+    } else {
+        accountInvalidatedAt.clear();
+        accountQuotaCache.clear();
+        accountQuotaReporter.invalidate();
+        fetchQuotaSummary.clear();
     }
+}
+
+/** Format raw model quotas into the shape returned by /health */
+function formatHealthModels(quotas) {
+    const models = {};
+    for (const [modelId, info] of Object.entries(quotas || {})) {
+        models[modelId] = {
+            remaining: info.remainingFraction !== null ? `${Math.round(info.remainingFraction * 100)}%` : 'N/A',
+            remainingFraction: info.remainingFraction,
+            resetTime: info.resetTime || null
+        };
+    }
+    return models;
+}
+
+/** Load one account's subscription and model quotas (handles ban and VALIDATION_REQUIRED marking) */
+async function loadHealthQuotas(account) {
+    const r = await refreshAccountQuota(accountManager, account);
+    return {
+        ...r,
+        subscription: account.subscription || { tier: 'unknown', projectId: null }
+    };
+}
+
+/**
+ * Read one account's quota result through the shared cache, reusing fresh
+ * background/persisted `account.quota` data when available.
+ */
+function getCachedAccountQuota(account, { refresh = false } = {}) {
+    const lastChecked = account?.quota?.lastChecked ? new Date(account.quota.lastChecked).getTime() : 0;
+    const models = account?.quota?.models;
+    const resetAt = accountInvalidatedAt.get(account.email) || 0;
+    if (Number.isFinite(lastChecked) && lastChecked > resetAt && models && Object.keys(models).length > 0
+        && Date.now() - lastChecked < ACCOUNT_QUOTA_TTL_MS) {
+        accountQuotaCache.seed(account.email, {
+            status: 'ok',
+            quotas: models,
+            subscription: account.subscription || { tier: 'unknown', projectId: null }
+        }, lastChecked);
+    }
+    return accountQuotaCache.get(account.email, () => loadHealthQuotas(account), { refresh });
 }
 
 /**
@@ -390,9 +451,7 @@ app.get('/health', async (req, res) => {
         await ensureInitialized();
         const start = Date.now();
 
-        const status = accountManager.getStatus();
         const allAccounts = accountManager.getAllAccounts();
-
         const forceRefresh = req.query.refresh === 'true';
 
         // Fetch quotas for each account in parallel to get detailed model info
@@ -412,6 +471,15 @@ app.get('/health', async (req, res) => {
                     rateLimitCooldownRemaining: soonestReset ? Math.max(0, soonestReset - Date.now()) : 0
                 };
 
+                // Skip disabled accounts without calling Google
+                if (account.enabled === false) {
+                    return {
+                        ...baseInfo,
+                        status: 'disabled',
+                        models: {}
+                    };
+                }
+
                 // Skip invalid accounts for quota check
                 if (account.isInvalid) {
                     return {
@@ -422,12 +490,12 @@ app.get('/health', async (req, res) => {
                     };
                 }
 
-                // Quotas cost Google calls, so a monitor probing /health reuses them (#435)
-                const quotaResult = await healthQuotas.get(account.email, () => loadHealthQuotas(account), { refresh: forceRefresh });
-                if (quotaResult.error !== undefined) {
+                // Quotas cost Google calls, so /health and /account-limits share one cache (#435)
+                const quotaResult = await getCachedAccountQuota(account, { refresh: forceRefresh });
+                if (quotaResult.status !== 'ok') {
                     return {
                         ...baseInfo,
-                        status: 'error',
+                        status: quotaResult.status,
                         error: quotaResult.error,
                         models: {}
                     };
@@ -435,7 +503,7 @@ app.get('/health', async (req, res) => {
                 return {
                     ...baseInfo,
                     status: isRateLimited ? 'rate-limited' : 'ok',
-                    models: quotaResult.models
+                    models: formatHealthModels(quotaResult.quotas)
                 };
             })
         );
@@ -453,6 +521,8 @@ app.get('/health', async (req, res) => {
                 };
             }
         });
+
+        const status = accountManager.getStatus();
 
         res.json({
             status: 'ok',
@@ -482,6 +552,7 @@ app.get('/health', async (req, res) => {
  * Account limits endpoint - fetch quota/limits for all accounts × all models
  * Returns a table showing remaining quota and reset time for each combination
  * Use ?format=table for ASCII table output, default is JSON
+ * Use ?refresh=true to request a fresh check (throttled to once per 60 s per account)
  */
 app.get('/account-limits', async (req, res) => {
     try {
@@ -506,9 +577,20 @@ app.get('/account-limits', async (req, res) => {
         const allAccounts = accountManager.getAllAccounts();
         const format = req.query.format || 'json';
         const includeHistory = req.query.includeHistory === 'true';
+        const forceRefresh = req.query.refresh === 'true';
 
         const results = await Promise.allSettled(
             allAccounts.map(async (account) => {
+                // Keep disabled accounts in the list with their last cached quotas without calling Google
+                if (account.enabled === false) {
+                    return {
+                        email: account.email,
+                        status: 'disabled',
+                        subscription: account.subscription || { tier: 'unknown', projectId: null },
+                        models: account.quota?.models || {}
+                    };
+                }
+
                 // Skip invalid accounts (a saved ToS ban shows as banned, so the
                 // dashboard offers Appeal, and Refresh to clear it once lifted)
                 if (account.isInvalid) {
@@ -516,16 +598,17 @@ app.get('/account-limits', async (req, res) => {
                         email: account.email,
                         status: isBanned(account) ? 'banned' : 'invalid',
                         error: account.invalidReason,
+                        subscription: account.subscription || { tier: 'unknown', projectId: null },
                         models: {}
                     };
                 }
 
-                const r = await refreshAccountQuota(accountManager, account);
+                const r = await getCachedAccountQuota(account, { refresh: forceRefresh });
                 if (r.status === 'ok') {
                     return {
                         email: account.email,
                         status: 'ok',
-                        subscription: account.subscription,
+                        subscription: r.subscription || account.subscription || { tier: 'unknown', projectId: null },
                         models: r.quotas
                     };
                 }
@@ -533,7 +616,7 @@ app.get('/account-limits', async (req, res) => {
                     email: account.email,
                     status: r.status,
                     error: r.error,
-                    subscription: account.subscription || { tier: 'unknown', projectId: null },
+                    subscription: r.subscription || account.subscription || { tier: 'unknown', projectId: null },
                     models: {}
                 };
             })
@@ -589,7 +672,11 @@ app.get('/account-limits', async (req, res) => {
 
                 const accLimit = accountLimits.find(a => a.email === acc.email);
                 let accStatus;
-                if (acc.isInvalid) {
+                if (acc.enabled === false || accLimit?.status === 'disabled') {
+                    accStatus = 'disabled';
+                } else if (accLimit?.status === 'banned' || isBanned(acc)) {
+                    accStatus = 'banned';
+                } else if (acc.isInvalid || accLimit?.status === 'invalid') {
                     accStatus = 'invalid';
                 } else if (accLimit?.status === 'error') {
                     accStatus = 'error';
@@ -748,6 +835,7 @@ app.post('/refresh-token', async (req, res) => {
         // Clear all caches
         accountManager.clearTokenCache();
         accountManager.clearProjectCache();
+        invalidateAccountCaches();
         // Force refresh default token
         const token = await forceRefresh();
         res.json({

@@ -22,7 +22,7 @@ import { readServerPresets, saveServerPreset, updateServerPreset, deleteServerPr
 import { logger } from '../utils/logger.js';
 import { getAuthorizationUrl, completeOAuthFlow, startCallbackServer } from '../auth/oauth.js';
 import { loadAccounts, saveAccounts } from '../account-manager/storage.js';
-import { isBanned } from '../account-manager/rate-limits.js';
+import { isBanned, VALIDATION_REQUIRED_REASON } from '../account-manager/rate-limits.js';
 import { getPackageVersion } from '../utils/helpers.js';
 import { mountBackendRoutes } from './backend-routes.js';
 import { getBackend } from '../backend.js';
@@ -88,6 +88,7 @@ async function addAccount(accountData) {
             enabled: true,
             isInvalid: false,
             invalidReason: null,
+            verifyUrl: null,
             addedAt: accounts[existingIndex].addedAt || new Date().toISOString()
         };
         logger.info(`[WebUI] Account ${accountData.email} updated`);
@@ -258,8 +259,10 @@ function validateConfigFields(input) {
  * @param {Express} app - Express application instance
  * @param {string} dirname - __dirname of the calling module (for static file path)
  * @param {AccountManager} accountManager - Account manager instance
+ * @param {Object} [options] - Optional lifecycle hooks
+ * @param {(email?: string|null) => void} [options.onAccountReset] - Clear cached quota/summary entries when an account is explicitly reset, re-authed, or removed
  */
-export function mountWebUI(app, dirname, accountManager) {
+export function mountWebUI(app, dirname, accountManager, { onAccountReset } = {}) {
     // Apply auth middleware
     app.use(createAuthMiddleware());
 
@@ -303,9 +306,10 @@ export function mountWebUI(app, dirname, accountManager) {
             //   proxy marks the account and moves on, as before.
             // Auth errors (no verifyUrl) still require OAuth re-auth via FIX button.
             const account = accountManager.getAllAccounts().find(a => a.email === email);
-            if (account && account.isInvalid && (account.verifyUrl || isBanned(account))) {
+            if (account && account.isInvalid && (account.verifyUrl || isBanned(account) || account.invalidReason === VALIDATION_REQUIRED_REASON)) {
                 accountManager.clearInvalid(email);
             }
+            onAccountReset?.(email);
 
             res.json({
                 status: 'ok',
@@ -352,6 +356,7 @@ export function mountWebUI(app, dirname, accountManager) {
 
             // Reload AccountManager to pick up changes
             await accountManager.reload();
+            onAccountReset?.(email);
 
             res.json({
                 status: 'ok',
@@ -546,6 +551,9 @@ export function mountWebUI(app, dirname, accountManager) {
 
             // Reload AccountManager
             await accountManager.reload();
+            for (const email of [...results.added, ...results.updated]) {
+                onAccountReset?.(email);
+            }
 
             logger.info(`[WebUI] Import complete: ${results.added.length} added, ${results.updated.length} updated, ${results.failed.length} failed`);
 
@@ -1184,6 +1192,7 @@ export function mountWebUI(app, dirname, accountManager) {
 
                         // Reload AccountManager to pick up the new account
                         await accountManager.reload();
+                        onAccountReset?.(accountData.email);
 
                         logger.success(`[WebUI] Account ${accountData.email} added successfully`);
                     } catch (err) {
@@ -1250,6 +1259,7 @@ export function mountWebUI(app, dirname, accountManager) {
 
             // Reload AccountManager to pick up the new account
             await accountManager.reload();
+            onAccountReset?.(accountData.email);
 
             // Abort the callback server since manual completion succeeded
             if (abortServer) {
