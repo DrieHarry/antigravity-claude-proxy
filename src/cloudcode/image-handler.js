@@ -8,6 +8,7 @@
  */
 
 import crypto from 'crypto';
+import { config } from '../config.js';
 import {
     ANTIGRAVITY_ENDPOINT_FALLBACKS,
     DEFAULT_IMAGE_MODEL,
@@ -19,6 +20,8 @@ import {
     EXTENDED_COOLDOWN_MS,
     CAPACITY_BACKOFF_TIERS_MS,
     MAX_CAPACITY_RETRIES,
+    MAX_SHORT_RATE_LIMIT_RETRIES,
+    IMAGE_REQUEST_TIMEOUT_MS,
     BACKOFF_BY_ERROR_TYPE,
     isImageModel
 } from '../constants.js';
@@ -63,8 +66,17 @@ export const SUPPORTED_IMAGE_MIME_TYPES = new Set([
 
 export const MAX_IMAGE_COUNT = 4;
 export const MAX_EDIT_INPUT_IMAGES = 4;
-export const MAX_SHORT_RATE_LIMIT_RETRIES = 3;
-export const IMAGE_REQUEST_TIMEOUT_MS = 120_000;
+export { MAX_SHORT_RATE_LIMIT_RETRIES, IMAGE_REQUEST_TIMEOUT_MS };
+
+function resolveImageTimeoutMs(override) {
+    const raw = override ?? config?.imageRequestTimeoutMs ?? IMAGE_REQUEST_TIMEOUT_MS;
+    return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : 120000;
+}
+
+function resolveMaxShortRateLimitRetries(override) {
+    const raw = override ?? config?.maxShortRateLimitRetries ?? MAX_SHORT_RATE_LIMIT_RETRIES;
+    return typeof raw === 'number' && Number.isInteger(raw) && raw >= 0 ? raw : 3;
+}
 
 const ASPECT_RATIO_VALUES = SUPPORTED_ASPECT_RATIOS.map((label) => {
     const [w, h] = label.split(':').map(Number);
@@ -511,8 +523,10 @@ function extractUpstreamErrorMessage(errorText) {
 async function callSingleImageGeneration(
     requestSpec,
     accountManager,
-    { fallbackEnabled = false, signal, timeoutMs = IMAGE_REQUEST_TIMEOUT_MS } = {}
+    { fallbackEnabled = false, signal, timeoutMs, maxShortRateLimitRetries } = {}
 ) {
+    const effectiveTimeoutMs = resolveImageTimeoutMs(timeoutMs);
+    const effectiveMaxShortRetries = resolveMaxShortRateLimitRetries(maxShortRateLimitRetries);
     const { model } = requestSpec;
     const maxAttempts = Math.max(MAX_RETRIES, accountManager.getAccountCount() + 1);
     let lastNetworkError = null;
@@ -539,7 +553,7 @@ async function callSingleImageGeneration(
                 const minWaitMs = Math.max(accountManager.getMinWaitTimeMs(model), 1000);
                 const resetTime = new Date(Date.now() + minWaitMs).toISOString();
 
-                if (minWaitMs > MAX_WAIT_BEFORE_ERROR_MS || rateLimitWaitCycles >= MAX_SHORT_RATE_LIMIT_RETRIES) {
+                if (minWaitMs > MAX_WAIT_BEFORE_ERROR_MS || rateLimitWaitCycles >= effectiveMaxShortRetries) {
                     if (fallbackEnabled) {
                         const fallbackModel = getFallbackModel(model);
                         if (fallbackModel && isImageModel(fallbackModel)) {
@@ -547,7 +561,7 @@ async function callSingleImageGeneration(
                             return await callSingleImageGeneration(
                                 { ...requestSpec, model: fallbackModel },
                                 accountManager,
-                                { fallbackEnabled: false, signal, timeoutMs }
+                                { fallbackEnabled: false, signal, timeoutMs: effectiveTimeoutMs, maxShortRateLimitRetries: effectiveMaxShortRetries }
                             );
                         }
                     }
@@ -599,7 +613,7 @@ async function callSingleImageGeneration(
             while (endpointIndex < ANTIGRAVITY_ENDPOINT_FALLBACKS.length) {
                 if (signal?.aborted) throw new ClientDisconnectedError();
                 const endpoint = ANTIGRAVITY_ENDPOINT_FALLBACKS[endpointIndex];
-                const timeoutSignal = AbortSignal.timeout(timeoutMs);
+                const timeoutSignal = AbortSignal.timeout(effectiveTimeoutMs);
                 const fetchSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 
                 try {
@@ -647,7 +661,7 @@ async function callSingleImageGeneration(
                             }
 
                             if (resetMs !== null && resetMs < 1000) {
-                                if (shortRateLimitRetryCount < MAX_SHORT_RATE_LIMIT_RETRIES) {
+                                if (shortRateLimitRetryCount < effectiveMaxShortRetries) {
                                     shortRateLimitRetryCount++;
                                     await sleepOrAbort(resetMs, signal);
                                     continue;
@@ -673,7 +687,7 @@ async function callSingleImageGeneration(
                                 throw new Error(`QUOTA_EXHAUSTED: ${errorText}`);
                             }
 
-                            if (shortRateLimitRetryCount < MAX_SHORT_RATE_LIMIT_RETRIES) {
+                            if (shortRateLimitRetryCount < effectiveMaxShortRetries) {
                                 shortRateLimitRetryCount++;
                                 accountManager.markRateLimited(account.email, backoff.delayMs, model);
                                 await sleepOrAbort(backoff.delayMs, signal);
@@ -773,7 +787,7 @@ async function callSingleImageGeneration(
                     let normalizedError = endpointError;
                     if (timeoutSignal.aborted || endpointError?.name === 'TimeoutError') {
                         normalizedError = Object.assign(
-                            new Error(`Request timeout after ${timeoutMs}ms`),
+                            new Error(`Request timeout after ${effectiveTimeoutMs}ms`),
                             { code: 'ETIMEDOUT', cause: endpointError }
                         );
                     }
@@ -841,7 +855,7 @@ async function callSingleImageGeneration(
             return await callSingleImageGeneration(
                 { ...requestSpec, model: fallbackModel },
                 accountManager,
-                { fallbackEnabled: false, signal, timeoutMs }
+                { fallbackEnabled: false, signal, timeoutMs: effectiveTimeoutMs, maxShortRateLimitRetries: effectiveMaxShortRetries }
             );
         }
     }
@@ -923,7 +937,7 @@ export function validateImageRequest(input) {
 export async function generateImages(
     input,
     accountManager,
-    { fallbackEnabled = false, signal, timeoutMs = IMAGE_REQUEST_TIMEOUT_MS } = {}
+    { fallbackEnabled = false, signal, timeoutMs, maxShortRateLimitRetries } = {}
 ) {
     const validated = validateImageRequest(input);
     const data = [];
@@ -939,7 +953,7 @@ export async function generateImages(
                 imageConfig: validated.imageConfig
             },
             accountManager,
-            { fallbackEnabled, signal, timeoutMs }
+            { fallbackEnabled, signal, timeoutMs, maxShortRateLimitRetries }
         );
         resolvedModel = result.model;
 

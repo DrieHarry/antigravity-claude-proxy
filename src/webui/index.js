@@ -148,7 +148,7 @@ function createAuthMiddleware() {
  */
 function validateConfigFields(input) {
     const updates = {};
-    const { maxRetries, retryBaseMs, retryMaxMs, defaultCooldownMs, maxWaitBeforeErrorMs, maxAccounts, globalQuotaThreshold, accountSelection, rateLimitDedupWindowMs, maxConsecutiveFailures, extendedCooldownMs, maxCapacityRetries, switchAccountDelayMs, capacityBackoffTiersMs } = input;
+    const { maxRetries, retryBaseMs, retryMaxMs, defaultCooldownMs, maxWaitBeforeErrorMs, maxAccounts, globalQuotaThreshold, accountSelection, rateLimitDedupWindowMs, maxConsecutiveFailures, extendedCooldownMs, maxCapacityRetries, maxShortRateLimitRetries, imageRequestTimeoutMs, switchAccountDelayMs, capacityBackoffTiersMs } = input;
 
     if (typeof maxRetries === 'number' && maxRetries >= 1 && maxRetries <= 20) {
         updates.maxRetries = maxRetries;
@@ -182,6 +182,12 @@ function validateConfigFields(input) {
     }
     if (typeof maxCapacityRetries === 'number' && maxCapacityRetries >= 1 && maxCapacityRetries <= 10) {
         updates.maxCapacityRetries = maxCapacityRetries;
+    }
+    if (typeof maxShortRateLimitRetries === 'number' && Number.isInteger(maxShortRateLimitRetries) && maxShortRateLimitRetries >= 0 && maxShortRateLimitRetries <= 10) {
+        updates.maxShortRateLimitRetries = maxShortRateLimitRetries;
+    }
+    if (typeof imageRequestTimeoutMs === 'number' && Number.isFinite(imageRequestTimeoutMs) && imageRequestTimeoutMs >= 10000 && imageRequestTimeoutMs <= 600000) {
+        updates.imageRequestTimeoutMs = imageRequestTimeoutMs;
     }
     if (typeof switchAccountDelayMs === 'number' && switchAccountDelayMs >= 1000 && switchAccountDelayMs <= 60000) {
         updates.switchAccountDelayMs = switchAccountDelayMs;

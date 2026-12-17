@@ -575,4 +575,8 @@ window.translations.en = {
     imagesMaxFiles: "You can attach up to {max} images.",
     imagesModelNote: "Note",
     imagesAuto: "Auto",
+    imageRequestTimeout: "Image Request Timeout",
+    imageRequestTimeoutDesc: "Per-request upstream timeout for image generation and editing (10s–10m).",
+    maxShortRateLimitRetries: "Max Short 429 Retries",
+    maxShortRateLimitRetriesDesc: "Short-delay 429 retries on image requests before rotating accounts. Set to 0 to disable.",
 };

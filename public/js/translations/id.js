@@ -620,4 +620,8 @@ window.translations.id = {
     imagesMaxFiles: "Anda dapat melampirkan hingga {max} gambar.",
     imagesModelNote: "Catatan",
     imagesAuto: "Otomatis",
+    imageRequestTimeout: "Batas Waktu Permintaan Gambar",
+    imageRequestTimeoutDesc: "Batas waktu upstream per permintaan untuk pembuatan dan pengeditan gambar (10d–10m).",
+    maxShortRateLimitRetries: "Maks. Retry 429 Singkat",
+    maxShortRateLimitRetriesDesc: "Retry 429 jeda singkat pada permintaan gambar sebelum berganti akun. Atur ke 0 untuk menonaktifkan.",
 };

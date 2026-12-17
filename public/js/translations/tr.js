@@ -565,4 +565,8 @@ window.translations.tr = {
     imagesMaxFiles: "En fazla {max} görsel ekleyebilirsiniz.",
     imagesModelNote: "Not",
     imagesAuto: "Otomatik",
+    imageRequestTimeout: "Görsel İsteği Zaman Aşımı",
+    imageRequestTimeoutDesc: "Görsel oluşturma ve düzenleme için istek başına üst akış zaman aşımı (10sn–10dk).",
+    maxShortRateLimitRetries: "Maks. Kısa 429 Yeniden Denemesi",
+    maxShortRateLimitRetriesDesc: "Görsel isteklerinde hesap değiştirmeden önce kısa gecikmeli 429 yeniden denemeleri. Devre dışı bırakmak için 0 yapın.",
 };

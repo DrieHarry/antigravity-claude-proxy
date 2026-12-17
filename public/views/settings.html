@@ -1968,6 +1968,64 @@
                                     accounts.</p>
                             </div>
                         </div>
+
+                        <!-- Image Generation Tuning -->
+                        <div class="space-y-4 pt-2 border-t border-space-border/10">
+                            <div class="flex items-center gap-2 mb-2">
+                                <span class="text-[11px] text-gray-500 font-medium"
+                                    x-text="$store.global.t('images')">Images</span>
+                            </div>
+
+                            <div class="form-control">
+                                <label class="label pt-0">
+                                    <span class="label-text text-gray-400 text-xs"
+                                        x-text="$store.global.t('imageRequestTimeout')">Image Request Timeout</span>
+                                    <span class="label-text-alt font-mono text-neon-cyan text-xs font-semibold"
+                                        x-text="formatMsValue(serverConfig.imageRequestTimeoutMs ?? 120000)"></span>
+                                </label>
+                                <div class="flex gap-3 items-center">
+                                    <input type="range" min="10000" max="600000" step="10000"
+                                        class="custom-range custom-range-cyan flex-1"
+                                        :value="serverConfig.imageRequestTimeoutMs ?? 120000"
+                                        :style="`background-size: ${((serverConfig.imageRequestTimeoutMs ?? 120000) - 10000) / 5900}% 100%`"
+                                        @input="toggleImageRequestTimeoutMs($event.target.value)"
+                                        aria-label="Image request timeout slider">
+                                    <input type="number" min="10000" max="600000" step="1000"
+                                        class="input input-xs input-bordered w-24 bg-space-800 border-space-border text-white font-mono text-center"
+                                        :value="serverConfig.imageRequestTimeoutMs ?? 120000"
+                                        @change="toggleImageRequestTimeoutMs($event.target.value)"
+                                        aria-label="Image request timeout value">
+                                </div>
+                                <p class="text-[10px] text-gray-600 mt-1 leading-tight"
+                                    x-text="$store.global.t('imageRequestTimeoutDesc')">Per-request upstream timeout for
+                                    image generation and editing (10s–10m).</p>
+                            </div>
+
+                            <div class="form-control">
+                                <label class="label pt-0">
+                                    <span class="label-text text-gray-400 text-xs"
+                                        x-text="$store.global.t('maxShortRateLimitRetries')">Max Short 429 Retries</span>
+                                    <span class="label-text-alt font-mono text-neon-cyan text-xs font-semibold"
+                                        x-text="serverConfig.maxShortRateLimitRetries ?? 3"></span>
+                                </label>
+                                <div class="flex gap-3 items-center">
+                                    <input type="range" min="0" max="10" step="1"
+                                        class="custom-range custom-range-cyan flex-1"
+                                        :value="serverConfig.maxShortRateLimitRetries ?? 3"
+                                        :style="`background-size: ${(serverConfig.maxShortRateLimitRetries ?? 3) * 10}% 100%`"
+                                        @input="toggleMaxShortRateLimitRetries($event.target.value)"
+                                        aria-label="Max short 429 retries slider">
+                                    <input type="number" min="0" max="10" step="1"
+                                        class="input input-xs input-bordered w-16 bg-space-800 border-space-border text-white font-mono text-center"
+                                        :value="serverConfig.maxShortRateLimitRetries ?? 3"
+                                        @change="toggleMaxShortRateLimitRetries($event.target.value)"
+                                        aria-label="Max short 429 retries value">
+                                </div>
+                                <p class="text-[10px] text-gray-600 mt-1 leading-tight"
+                                    x-text="$store.global.t('maxShortRateLimitRetriesDesc')">Short-delay 429 retries on
+                                    image requests before rotating accounts. Set to 0 to disable.</p>
+                            </div>
+                        </div>
                     </div>
                 </div>
 

@@ -52,6 +52,8 @@ const DEFAULT_CONFIG = {
     maxConsecutiveFailures: 3,     // Before applying extended cooldown
     extendedCooldownMs: 60000,     // 1 minute extended cooldown
     maxCapacityRetries: 5,         // Max retries for capacity exhaustion
+    maxShortRateLimitRetries: 3,   // Max short-delay 429 retries for image generation (0 = disable)
+    imageRequestTimeoutMs: 120000, // Per-request upstream timeout for image generation (2 minutes)
     switchAccountDelayMs: 5000,    // Delay before switching accounts on rate limit
     capacityBackoffTiersMs: [5000, 10000, 20000, 30000, 60000], // Progressive backoff tiers for capacity exhaustion
     // System instruction cloak mode sent to Cloud Code:

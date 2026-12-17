@@ -13,6 +13,8 @@
  *    and 501 on agy backend.
  * 6. WebUI view/component/translation wiring & Alpine controller behavior (vm sandbox).
  */
+const { execFileSync } = require('child_process');
+const { pathToFileURL } = require('url');
 const fs = require('fs');
 const http = require('http');
 const os = require('os');
@@ -231,7 +233,7 @@ async function runTests() {
     const { ClientDisconnectedError } = await import('../src/errors.js');
     const { BANNED_REASON, VALIDATION_REQUIRED_REASON } = await import('../src/account-manager/rate-limits.js');
     const { clearRateLimitState } = await import('../src/cloudcode/rate-limit-state.js');
-    const { config } = await import('../src/config.js');
+    const configMod = await import('../src/config.js');
     const { overrideBackend } = await import('../src/backend.js');
     const { default: app, accountManager } = await import('../src/server.js');
 
@@ -257,9 +259,11 @@ async function runTests() {
             acc.consecutiveFailures = 0;
         }
         accountManager.resetAllRateLimits();
-        config.apiKey = '';
-        config.webuiPassword = '';
-        config.modelMapping = {};
+        configMod.config.apiKey = '';
+        configMod.config.webuiPassword = '';
+        configMod.config.modelMapping = {};
+        configMod.config.imageRequestTimeoutMs = 120000;
+        configMod.config.maxShortRateLimitRetries = 3;
         overrideBackend('cloudcode');
     }
 
@@ -912,8 +916,8 @@ async function runTests() {
         await test('Auth isolation: /v1 enforces apiKey, /api enforces request guard + webuiPassword, agy returns 501', async () => {
             resetAccountsAndCalls();
             fetchHandler = async () => makeImageSuccessResponse();
-            config.apiKey = 'secret-api-key';
-            config.webuiPassword = 'secret-ui-password';
+            configMod.config.apiKey = 'secret-api-key';
+            configMod.config.webuiPassword = 'secret-ui-password';
 
             const v1NoKey = await httpRequest(port, '/v1/images/generations', {
                 method: 'POST',
@@ -1150,6 +1154,223 @@ async function runTests() {
             // Destroy revokes every created object URL
             studio.destroy();
             assertEqual(revoked.length, blobCounter, 'all object URLs revoked on destroy');
+        });
+
+        await test('imageRequestTimeoutMs and maxShortRateLimitRetries config, API bounds, and 0-retry behavior', async () => {
+            resetAccountsAndCalls();
+
+            // Defaults on constants and GET /api/config
+            assertEqual(constants.IMAGE_REQUEST_TIMEOUT_MS, 120000);
+            assertEqual(constants.MAX_SHORT_RATE_LIMIT_RETRIES, 3);
+            const initialCfg = await httpRequest(port, '/api/config');
+            assertEqual(initialCfg.status, 200, initialCfg.text);
+            assertEqual(initialCfg.json.config.imageRequestTimeoutMs, 120000);
+            assertEqual(initialCfg.json.config.maxShortRateLimitRetries, 3);
+
+            // Reject out-of-range and non-integer values
+            for (const bad of [
+                { imageRequestTimeoutMs: 9999 },
+                { imageRequestTimeoutMs: 600001 },
+                { imageRequestTimeoutMs: '120000' },
+                { maxShortRateLimitRetries: -1 },
+                { maxShortRateLimitRetries: 11 },
+                { maxShortRateLimitRetries: 1.5 },
+                { maxShortRateLimitRetries: '0' }
+            ]) {
+                const res = await httpRequest(port, '/api/config', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(bad)
+                });
+                assertEqual(res.status, 400, `expected 400 for ${JSON.stringify(bad)}, got ${res.status}: ${res.text}`);
+            }
+
+            try {
+                // Accept min/max boundaries and persist 0 cleanly
+                const saveMin = await httpRequest(port, '/api/config', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ imageRequestTimeoutMs: 10000, maxShortRateLimitRetries: 0 })
+                });
+                assertEqual(saveMin.status, 200, saveMin.text);
+                assertEqual(saveMin.json.config.imageRequestTimeoutMs, 10000);
+                assertEqual(saveMin.json.config.maxShortRateLimitRetries, 0);
+
+                const onDisk = JSON.parse(fs.readFileSync(path.join(CONFIG_DIR, 'config.json'), 'utf8'));
+                assertEqual(onDisk.imageRequestTimeoutMs, 10000);
+                assertEqual(onDisk.maxShortRateLimitRetries, 0);
+
+                // maxShortRateLimitRetries: 0 disables short-delay 429 retries live (rotates immediately)
+                calls.length = 0;
+                let firstToken = null;
+                fetchHandler = async ({ token }) => {
+                    if (!firstToken) firstToken = token;
+                    if (token === firstToken) {
+                        return new Response(JSON.stringify({ error: { message: 'slow down' } }), {
+                            status: 429,
+                            headers: { 'Content-Type': 'application/json', 'retry-after': '0' }
+                        });
+                    }
+                    return makeImageSuccessResponse();
+                };
+                const noRetryRes = await httpRequest(port, '/v1/images/generations', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ prompt: 'no short retries' })
+                });
+                assertEqual(noRetryRes.status, 200, noRetryRes.text);
+                const genCalls = calls.filter(c => c.url.includes(':generateContent'));
+                assertEqual(genCalls.filter(c => c.token === firstToken).length, 1, '0 short retries before rotating');
+                assertEqual(genCalls.filter(c => c.token !== firstToken).length, 1, 'rotated immediately to second account');
+
+                // With maxShortRateLimitRetries: 0 and all accounts briefly rate-limited, returns 429 without waiting
+                for (const acc of accountManager.getAllAccounts()) {
+                    accountManager.markRateLimited(acc.email, 5000, 'gemini-nano-banana-3');
+                }
+                const waitStart = Date.now();
+                const allLimited = await httpRequest(port, '/v1/images/generations', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ prompt: 'fail fast when all limited' })
+                });
+                assertEqual(allLimited.status, 429, allLimited.text);
+                assert(Date.now() - waitStart < 1000, 'did not sleep when maxShortRateLimitRetries=0');
+
+                // Upper bounds accepted
+                const saveMax = await httpRequest(port, '/api/config', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ imageRequestTimeoutMs: 600000, maxShortRateLimitRetries: 10 })
+                });
+                assertEqual(saveMax.status, 200, saveMax.text);
+                assertEqual(saveMax.json.config.imageRequestTimeoutMs, 600000);
+                assertEqual(saveMax.json.config.maxShortRateLimitRetries, 10);
+
+                // Live config.imageRequestTimeoutMs applies when timeoutMs option is omitted
+                resetAccountsAndCalls();
+                configMod.config.imageRequestTimeoutMs = 30;
+                fetchHandler = async ({ url, options }) => {
+                    if (url.includes('daily-cloudcode-pa')) {
+                        return await new Promise((_, reject) => {
+                            options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true });
+                        });
+                    }
+                    return makeImageSuccessResponse();
+                };
+                const cfgTimed = await generateImages({ prompt: 'live config timeout' }, accountManager);
+                assertEqual(cfgTimed.data.length, 1);
+                assert(calls.some(c => c.url.includes('https://cloudcode-pa.googleapis.com/')));
+            } finally {
+                configMod.saveConfig({ imageRequestTimeoutMs: 120000, maxShortRateLimitRetries: 3 });
+                resetAccountsAndCalls();
+            }
+
+            // Fresh process load preserves maxShortRateLimitRetries: 0 (no || 3 bug) and custom timeout
+            const freshHome = fs.mkdtempSync(path.join(os.tmpdir(), 'image-cfg-fresh-'));
+            try {
+                const freshCfgDir = path.join(freshHome, '.config', 'antigravity-proxy');
+                fs.mkdirSync(freshCfgDir, { recursive: true });
+                fs.writeFileSync(path.join(freshCfgDir, 'config.json'), JSON.stringify({
+                    imageRequestTimeoutMs: 45000,
+                    maxShortRateLimitRetries: 0
+                }));
+                const constantsUrl = pathToFileURL(path.join(ROOT_DIR, 'src/constants.js')).href;
+                const out = execFileSync(process.execPath, [
+                    '--input-type=module',
+                    '-e',
+                    `import { IMAGE_REQUEST_TIMEOUT_MS, MAX_SHORT_RATE_LIMIT_RETRIES } from '${constantsUrl}'; console.log('CFG_RESULT:' + JSON.stringify({ IMAGE_REQUEST_TIMEOUT_MS, MAX_SHORT_RATE_LIMIT_RETRIES }));`
+                ], {
+                    env: { ...process.env, HOME: freshHome, USERPROFILE: freshHome },
+                    encoding: 'utf8'
+                }).trim();
+                const resultLine = out.split(/\r?\n/).find(l => l.includes('CFG_RESULT:'));
+                assert(resultLine, `missing CFG_RESULT in stdout: ${out}`);
+                assertEqual(JSON.parse(resultLine.slice(resultLine.indexOf('CFG_RESULT:') + 'CFG_RESULT:'.length)), { IMAGE_REQUEST_TIMEOUT_MS: 45000, MAX_SHORT_RATE_LIMIT_RETRIES: 0 });
+            } finally {
+                fs.rmSync(freshHome, { recursive: true, force: true });
+            }
+
+            // WebUI settings markup, locale parity, and server-config validation (preserving 0)
+            const settingsHtml = fs.readFileSync(path.join(ROOT_DIR, 'public/views/settings.html'), 'utf8');
+            assert(settingsHtml.includes('serverConfig.imageRequestTimeoutMs ?? 120000'), 'settings.html uses ?? for imageRequestTimeoutMs');
+            assert(settingsHtml.includes('serverConfig.maxShortRateLimitRetries ?? 3'), 'settings.html uses ?? for maxShortRateLimitRetries');
+            assert(!settingsHtml.includes('serverConfig.maxShortRateLimitRetries ||'), 'settings.html never uses || for maxShortRateLimitRetries');
+            assert(settingsHtml.includes('toggleImageRequestTimeoutMs('), 'settings.html wires toggleImageRequestTimeoutMs');
+            assert(settingsHtml.includes('toggleMaxShortRateLimitRetries('), 'settings.html wires toggleMaxShortRateLimitRetries');
+
+            const newKeys = ['imageRequestTimeout', 'imageRequestTimeoutDesc', 'maxShortRateLimitRetries', 'maxShortRateLimitRetriesDesc'];
+            for (const locale of ['en', 'zh', 'tr', 'id', 'pt']) {
+                const src = fs.readFileSync(path.join(ROOT_DIR, `public/js/translations/${locale}.js`), 'utf8');
+                const ctx = { window: {} };
+                vm.runInNewContext(src, ctx);
+                for (const key of newKeys) {
+                    assert(typeof ctx.window.translations[locale][key] === 'string' && ctx.window.translations[locale][key].length > 0, `missing ${locale}.${key}`);
+                }
+            }
+
+            const savedFields = [];
+            const uiCtx = {
+                window: {
+                    Components: {},
+                    ErrorHandler: { showError: () => {} }
+                },
+                Alpine: {
+                    store: () => ({ t: (k) => k, showToast: () => {}, webuiPassword: '' })
+                },
+                setTimeout: (fn) => { fn(); return 1; },
+                clearTimeout: () => {},
+                console,
+                Number,
+                String,
+                Array,
+                Object,
+                JSON,
+                Math,
+                isNaN
+            };
+            vm.runInNewContext(fs.readFileSync(path.join(ROOT_DIR, 'public/js/config/constants.js'), 'utf8'), uiCtx);
+            vm.runInNewContext(fs.readFileSync(path.join(ROOT_DIR, 'public/js/utils/validators.js'), 'utf8'), uiCtx);
+            vm.runInNewContext(fs.readFileSync(path.join(ROOT_DIR, 'public/js/components/server-config.js'), 'utf8'), uiCtx);
+            uiCtx.window.utils = {
+                request: async (url, options) => {
+                    savedFields.push({ url, body: JSON.parse(options.body) });
+                    return {
+                        newPassword: null,
+                        response: { ok: true, json: async () => ({ status: 'ok', config: uiCtx.cfg.serverConfig }) }
+                    };
+                }
+            };
+            const cfgComp = uiCtx.window.Components.serverConfig();
+            uiCtx.cfg = cfgComp;
+            cfgComp.fetchServerConfig = async () => {};
+            cfgComp.serverConfig = { imageRequestTimeoutMs: 120000, maxShortRateLimitRetries: 3 };
+
+            cfgComp.toggleMaxShortRateLimitRetries('0');
+            assertEqual(cfgComp.serverConfig.maxShortRateLimitRetries, 0);
+            assertEqual(savedFields.pop().body, { maxShortRateLimitRetries: 0 });
+
+            // Invalid inputs (blank, decimal, out of range) do not trigger save
+            cfgComp.toggleMaxShortRateLimitRetries('');
+            cfgComp.toggleMaxShortRateLimitRetries('1.5');
+            cfgComp.toggleMaxShortRateLimitRetries('11');
+            cfgComp.toggleImageRequestTimeoutMs('5000');
+            assertEqual(savedFields.length, 0, 'invalid values must not POST /api/config');
+
+            cfgComp.toggleImageRequestTimeoutMs('10000');
+            assertEqual(savedFields.pop().body, { imageRequestTimeoutMs: 10000 });
+
+            // Preset validator & preview preserve 0 and reject decimals/blanks
+            cfgComp.validatePresetConfigField('maxShortRateLimitRetries', 0);
+            assertEqual(cfgComp.editingConfigErrors.maxShortRateLimitRetries, undefined);
+            cfgComp.validatePresetConfigField('maxShortRateLimitRetries', 1.5);
+            assert(Boolean(cfgComp.editingConfigErrors.maxShortRateLimitRetries));
+            cfgComp.validatePresetConfigField('maxShortRateLimitRetries', '');
+            assert(Boolean(cfgComp.editingConfigErrors.maxShortRateLimitRetries));
+            cfgComp.serverPresets = [{ name: 'Balanced', config: { imageRequestTimeoutMs: 120000, maxShortRateLimitRetries: 0 } }];
+            cfgComp.selectedServerPreset = 'Balanced';
+            const sections = cfgComp.getPresetPreviewSections().sections;
+            const imgSection = sections.find(s => s.rows.some(r => r.key === 'maxShortRateLimitRetries'));
+            assertEqual(imgSection.rows.find(r => r.key === 'maxShortRateLimitRetries').value, 0, 'preset preview displays 0, not —');
         });
     } finally {
         globalThis.fetch = realFetch;

@@ -580,4 +580,8 @@ window.translations.zh = {
     imagesMaxFiles: "最多可附加 {max} 张图像。",
     imagesModelNote: "说明",
     imagesAuto: "自动",
+    imageRequestTimeout: "图像请求超时",
+    imageRequestTimeoutDesc: "图像生成和编辑的单次上游请求超时时间（10 秒–10 分钟）。",
+    maxShortRateLimitRetries: "短延迟 429 最大重试次数",
+    maxShortRateLimitRetriesDesc: "图像请求遇到短延迟 429 时在切换账号前的重试次数。设为 0 可禁用。",
 };

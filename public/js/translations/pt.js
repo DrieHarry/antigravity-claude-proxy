@@ -519,4 +519,8 @@ window.translations.pt = {
     imagesMaxFiles: "Você pode anexar até {max} imagens.",
     imagesModelNote: "Nota",
     imagesAuto: "Auto",
+    imageRequestTimeout: "Tempo Limite de Imagem",
+    imageRequestTimeoutDesc: "Tempo limite upstream por solicitação para geração e edição de imagens (10s–10min).",
+    maxShortRateLimitRetries: "Máx. Retries 429 Curtos",
+    maxShortRateLimitRetriesDesc: "Retries 429 de atraso curto em solicitações de imagem antes de trocar de conta. Defina 0 para desativar.",
 };

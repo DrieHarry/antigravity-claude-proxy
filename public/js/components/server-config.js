@@ -385,6 +385,25 @@ window.Components.serverConfig = () => ({
             (v) => window.Validators.validateRange(v, MAX_CAPACITY_RETRIES_MIN, MAX_CAPACITY_RETRIES_MAX, 'Max Capacity Retries'));
     },
 
+    toggleImageRequestTimeoutMs(value) {
+        const { IMAGE_REQUEST_TIMEOUT_MIN, IMAGE_REQUEST_TIMEOUT_MAX } = window.AppConstants.VALIDATION;
+        this.saveConfigField('imageRequestTimeoutMs', value, 'Image Request Timeout',
+            (v) => window.Validators.validateTimeout(v, IMAGE_REQUEST_TIMEOUT_MIN, IMAGE_REQUEST_TIMEOUT_MAX));
+    },
+
+    toggleMaxShortRateLimitRetries(value) {
+        const { MAX_SHORT_RATE_LIMIT_RETRIES_MIN, MAX_SHORT_RATE_LIMIT_RETRIES_MAX } = window.AppConstants.VALIDATION;
+        this.saveConfigField('maxShortRateLimitRetries', value, 'Max Short Rate Limit Retries',
+            (v) => {
+                const raw = String(v ?? '').trim();
+                const parsed = raw === '' ? NaN : Number(raw);
+                if (!Number.isInteger(parsed)) {
+                    return window.Validators.validateRange(NaN, MAX_SHORT_RATE_LIMIT_RETRIES_MIN, MAX_SHORT_RATE_LIMIT_RETRIES_MAX, 'Max Short Rate Limit Retries');
+                }
+                return window.Validators.validateRange(parsed, MAX_SHORT_RATE_LIMIT_RETRIES_MIN, MAX_SHORT_RATE_LIMIT_RETRIES_MAX, 'Max Short Rate Limit Retries');
+            });
+    },
+
     // Toggle Account Selection Strategy
     async toggleStrategy(strategy) {
         const store = Alpine.store('global');
@@ -596,7 +615,8 @@ window.Components.serverConfig = () => ({
                 'maxRetries', 'retryBaseMs', 'retryMaxMs', 'defaultCooldownMs',
                 'maxWaitBeforeErrorMs', 'maxAccounts', 'globalQuotaThreshold',
                 'rateLimitDedupWindowMs', 'maxConsecutiveFailures', 'extendedCooldownMs',
-                'maxCapacityRetries', 'switchAccountDelayMs', 'capacityBackoffTiersMs',
+                'maxCapacityRetries', 'maxShortRateLimitRetries', 'imageRequestTimeoutMs',
+                'switchAccountDelayMs', 'capacityBackoffTiersMs',
                 'accountSelection'
             ];
             const presetConfig = {};
@@ -769,6 +789,13 @@ window.Components.serverConfig = () => ({
                     { label: store.t('maxCapacityRetries') || 'Max Capacity Retries', value: cfg.maxCapacityRetries ?? '—', differs: differs(cfg.maxCapacityRetries, cur.maxCapacityRetries), key: 'maxCapacityRetries', min: V.MAX_CAPACITY_RETRIES_MIN, max: V.MAX_CAPACITY_RETRIES_MAX, step: 1 },
                     { label: store.t('capacityBackoffTiers') || 'Capacity Backoff Tiers', value: (cfg.capacityBackoffTiersMs || []).map(v => this.formatMsValue(v)).join(', ') || '—', differs: differs(cfg.capacityBackoffTiersMs, cur.capacityBackoffTiersMs), key: 'capacityBackoffTiersMs', type: 'text' },
                 ]
+            },
+            {
+                label: store.t('images') || 'Images',
+                rows: [
+                    { label: store.t('imageRequestTimeout') || 'Image Request Timeout', value: this.formatMsValue(cfg.imageRequestTimeoutMs), differs: differs(cfg.imageRequestTimeoutMs, cur.imageRequestTimeoutMs), key: 'imageRequestTimeoutMs', min: V.IMAGE_REQUEST_TIMEOUT_MIN, max: V.IMAGE_REQUEST_TIMEOUT_MAX, step: 1000, suffix: 'ms' },
+                    { label: store.t('maxShortRateLimitRetries') || 'Max Short 429 Retries', value: cfg.maxShortRateLimitRetries ?? '—', differs: differs(cfg.maxShortRateLimitRetries, cur.maxShortRateLimitRetries), key: 'maxShortRateLimitRetries', min: V.MAX_SHORT_RATE_LIMIT_RETRIES_MIN, max: V.MAX_SHORT_RATE_LIMIT_RETRIES_MAX, step: 1 },
+                ]
             }
         ];
 
@@ -865,6 +892,8 @@ window.Components.serverConfig = () => ({
             maxConsecutiveFailures: cfg.maxConsecutiveFailures,
             extendedCooldownMs: cfg.extendedCooldownMs,
             maxCapacityRetries: cfg.maxCapacityRetries,
+            maxShortRateLimitRetries: cfg.maxShortRateLimitRetries,
+            imageRequestTimeoutMs: cfg.imageRequestTimeoutMs,
             switchAccountDelayMs: cfg.switchAccountDelayMs,
             capacityBackoffTiersMs: Array.isArray(cfg.capacityBackoffTiersMs) ? cfg.capacityBackoffTiersMs.join(', ') : '',
             accountSelection: { strategy: as.strategy || 'hybrid' },
@@ -909,6 +938,8 @@ window.Components.serverConfig = () => ({
             maxConsecutiveFailures: draft.maxConsecutiveFailures,
             extendedCooldownMs: draft.extendedCooldownMs,
             maxCapacityRetries: draft.maxCapacityRetries,
+            maxShortRateLimitRetries: draft.maxShortRateLimitRetries,
+            imageRequestTimeoutMs: draft.imageRequestTimeoutMs,
             switchAccountDelayMs: draft.switchAccountDelayMs,
         };
 
@@ -1019,7 +1050,7 @@ window.Components.serverConfig = () => ({
                     'maxRetries', 'retryBaseMs', 'retryMaxMs', 'defaultCooldownMs',
                     'maxWaitBeforeErrorMs', 'maxAccounts', 'globalQuotaThreshold',
                     'rateLimitDedupWindowMs', 'maxConsecutiveFailures', 'extendedCooldownMs',
-                    'maxCapacityRetries', 'switchAccountDelayMs',
+                    'maxCapacityRetries', 'maxShortRateLimitRetries', 'imageRequestTimeoutMs', 'switchAccountDelayMs',
                     'hs_initial', 'hs_successReward', 'hs_rateLimitPenalty', 'hs_failurePenalty',
                     'hs_recoveryPerHour', 'hs_minUsable', 'hs_maxScore',
                     'tb_maxTokens', 'tb_tokensPerMinute', 'tb_initialTokens',
@@ -1091,6 +1122,8 @@ window.Components.serverConfig = () => ({
             maxConsecutiveFailures: [V.MAX_CONSECUTIVE_FAILURES_MIN, V.MAX_CONSECUTIVE_FAILURES_MAX],
             extendedCooldownMs: [V.EXTENDED_COOLDOWN_MIN, V.EXTENDED_COOLDOWN_MAX],
             maxCapacityRetries: [V.MAX_CAPACITY_RETRIES_MIN, V.MAX_CAPACITY_RETRIES_MAX],
+            maxShortRateLimitRetries: [V.MAX_SHORT_RATE_LIMIT_RETRIES_MIN, V.MAX_SHORT_RATE_LIMIT_RETRIES_MAX],
+            imageRequestTimeoutMs: [V.IMAGE_REQUEST_TIMEOUT_MIN, V.IMAGE_REQUEST_TIMEOUT_MAX],
             switchAccountDelayMs: [V.SWITCH_ACCOUNT_DELAY_MIN, V.SWITCH_ACCOUNT_DELAY_MAX],
             // Health score
             hs_initial: [V.HS_INITIAL_MIN, V.HS_INITIAL_MAX],
@@ -1117,7 +1150,8 @@ window.Components.serverConfig = () => ({
         const range = ranges[key];
         if (!range) return;
 
-        if (isNaN(numVal) || numVal < range[0] || numVal > range[1]) {
+        const isBlank = String(value ?? '').trim() === '';
+        if (isBlank || isNaN(numVal) || numVal < range[0] || numVal > range[1] || (key === 'maxShortRateLimitRetries' && !Number.isInteger(numVal))) {
             this.editingConfigErrors[key] = `${range[0]}–${range[1]}`;
         } else {
             delete this.editingConfigErrors[key];

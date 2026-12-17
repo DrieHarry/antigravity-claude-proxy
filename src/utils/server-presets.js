@@ -149,7 +149,8 @@ export async function updateServerPreset(currentName, updates) {
             'maxRetries', 'retryBaseMs', 'retryMaxMs', 'defaultCooldownMs',
             'maxWaitBeforeErrorMs', 'maxAccounts', 'globalQuotaThreshold',
             'rateLimitDedupWindowMs', 'maxConsecutiveFailures', 'extendedCooldownMs',
-            'maxCapacityRetries', 'switchAccountDelayMs', 'capacityBackoffTiersMs',
+            'maxCapacityRetries', 'maxShortRateLimitRetries', 'imageRequestTimeoutMs',
+            'switchAccountDelayMs', 'capacityBackoffTiersMs',
             'accountSelection'
         ];
         const existing = allPresets[index].config || {};

@@ -175,6 +175,19 @@ export const EXTENDED_COOLDOWN_MS = config?.extendedCooldownMs || 60000; // 1 mi
 export const CAPACITY_BACKOFF_TIERS_MS = config?.capacityBackoffTiersMs || [5000, 10000, 20000, 30000, 60000];
 export const MAX_CAPACITY_RETRIES = config?.maxCapacityRetries || 5;
 
+// Image generation timeout and bounded short-delay 429 retries
+// Guard numeric values so maxShortRateLimitRetries: 0 cleanly disables short retries
+export const IMAGE_REQUEST_TIMEOUT_MS = (
+    typeof config?.imageRequestTimeoutMs === 'number'
+    && Number.isFinite(config.imageRequestTimeoutMs)
+    && config.imageRequestTimeoutMs > 0
+) ? config.imageRequestTimeoutMs : 120000;
+export const MAX_SHORT_RATE_LIMIT_RETRIES = (
+    typeof config?.maxShortRateLimitRetries === 'number'
+    && Number.isInteger(config.maxShortRateLimitRetries)
+    && config.maxShortRateLimitRetries >= 0
+) ? config.maxShortRateLimitRetries : 3;
+
 // Smart backoff by error type
 export const BACKOFF_BY_ERROR_TYPE = {
     RATE_LIMIT_EXCEEDED: 30000,      // 30 seconds
@@ -397,6 +410,8 @@ export const DEFAULT_SERVER_PRESETS = [
             maxConsecutiveFailures: 3,
             extendedCooldownMs: 60000,
             maxCapacityRetries: 5,
+            maxShortRateLimitRetries: 3,
+            imageRequestTimeoutMs: 120000,
             switchAccountDelayMs: 5000,
             capacityBackoffTiersMs: [5000, 10000, 20000, 30000, 60000],
             accountSelection: {
@@ -445,6 +460,8 @@ export const DEFAULT_SERVER_PRESETS = [
             maxConsecutiveFailures: 2,
             extendedCooldownMs: 30000,
             maxCapacityRetries: 3,
+            maxShortRateLimitRetries: 2,
+            imageRequestTimeoutMs: 120000,
             switchAccountDelayMs: 3000,
             capacityBackoffTiersMs: [3000, 6000, 12000, 20000, 40000],
             accountSelection: {
@@ -493,6 +510,8 @@ export const DEFAULT_SERVER_PRESETS = [
             maxConsecutiveFailures: 5,
             extendedCooldownMs: 120000,
             maxCapacityRetries: 8,
+            maxShortRateLimitRetries: 5,
+            imageRequestTimeoutMs: 180000,
             switchAccountDelayMs: 8000,
             capacityBackoffTiersMs: [8000, 15000, 30000, 45000, 90000],
             accountSelection: {
@@ -557,6 +576,8 @@ export default {
     EXTENDED_COOLDOWN_MS,
     CAPACITY_BACKOFF_TIERS_MS,
     MAX_CAPACITY_RETRIES,
+    MAX_SHORT_RATE_LIMIT_RETRIES,
+    IMAGE_REQUEST_TIMEOUT_MS,
     BACKOFF_BY_ERROR_TYPE,
     QUOTA_EXHAUSTED_BACKOFF_TIERS_MS,
     MIN_BACKOFF_MS,

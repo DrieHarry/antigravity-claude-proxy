@@ -95,6 +95,14 @@ window.AppConstants.VALIDATION = {
     MAX_CAPACITY_RETRIES_MIN: 1,
     MAX_CAPACITY_RETRIES_MAX: 10,
 
+    // Image generation short-delay 429 retries (0 - 10; 0 disables short retries)
+    MAX_SHORT_RATE_LIMIT_RETRIES_MIN: 0,
+    MAX_SHORT_RATE_LIMIT_RETRIES_MAX: 10,
+
+    // Image generation upstream timeout (10s - 10 minutes)
+    IMAGE_REQUEST_TIMEOUT_MIN: 10000,
+    IMAGE_REQUEST_TIMEOUT_MAX: 600000,
+
     // Global quota threshold (0 - 99%)
     GLOBAL_QUOTA_THRESHOLD_MIN: 0,
     GLOBAL_QUOTA_THRESHOLD_MAX: 99,
